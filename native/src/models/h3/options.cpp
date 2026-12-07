@@ -483,6 +483,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .models = o.models,
       .has_explicit_models = o.has_explicit_models,
       .is_vae_encode_int8 = o.is_vae_encode_int8,
+      .is_deterministic = o.is_deterministic,
       .vae_decode_precision = o.vae_decode_precision,
       .text_precision = o.text_precision,
       .vram_budget = o.vram_budget_bytes,

@@ -233,6 +233,7 @@ struct CodecPaths {
   std::filesystem::path models;
   bool has_explicit_models = false;
   bool is_vae_encode_int8 = true;
+  bool is_deterministic = false;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   std::optional<std::size_t> vram_budget;

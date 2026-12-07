@@ -29,7 +29,8 @@ struct EncodeTap {
 class Encoder {
  public:
   static std::unique_ptr<Encoder> load(const std::filesystem::path& checkpoint,
-                                       EncodePrecision precision = EncodePrecision::fp16);
+                                       EncodePrecision precision = EncodePrecision::fp16,
+                                       bool deterministic = false);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;
@@ -48,7 +49,7 @@ class Encoder {
 
  private:
   struct Impl;
-  explicit Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision);
+  explicit Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision, bool deterministic);
   std::unique_ptr<Impl> impl_;
 };
 

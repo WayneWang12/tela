@@ -26,7 +26,7 @@ void test_engine_option_keys() {
   for (const char* k : {"reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales",
                         "hessians", "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache",
                         "preload-codecs", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-                        "quant", "sampler", "steps", "megapixels"}) {
+                        "quant", "sampler", "steps", "megapixels", "deterministic"}) {
     require(engine::is_engine_option_key(k), std::string("expected engine key: ") + k);
   }
   for (const char* k : {"video-vae", "video-vae-decode", "image-vae", "audio-vae", "knots", "shift", "refmod",
@@ -86,6 +86,12 @@ void test_engine_parse_core_and_extra() {
 
   const engine::Options text_auto = parse_opts({"quant=text=auto"}, o);
   require(text_auto.text_quant == "auto" && !text_auto.has_explicit_text_quant, "quant=text=auto clears explicit flag");
+
+  require(!engine::Options{}.is_deterministic && parse_opts({"deterministic"}).is_deterministic &&
+              parse_opts({"deterministic=on"}).is_deterministic &&
+              !parse_opts({"deterministic=off"}, parse_opts({"deterministic=on"})).is_deterministic &&
+              parse_opts({"deterministic=on"}).extra.empty(),
+          "deterministic defaults off, toggles both ways, and never leaks into extra");
 
   const fs::path preset_path = check::scratch("engine_switch_cpu_preset.txt");
   {

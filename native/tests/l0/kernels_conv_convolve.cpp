@@ -363,6 +363,36 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
     }
   }
 
+  constexpr int moments_groups = 32;  // k_groups in models/h3/video_vae_encode.cpp
+  if (c.k % moments_groups == 0) {
+    const int frames = c.n * h.z;
+    const std::size_t bytes = conv::moments_bytes(frames, moments_groups);
+    const std::size_t count = std::size_t(frames) * moments_groups * 2;
+    float* d_moments = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_moments, bytes));
+    const auto moments_of = [&](bool det) {
+      CUDA_CHECK(cudaMemset(d_moments, 0xFF, bytes));
+      conv::convolve(conv::Path::base, format, x, w, c.stride_t, c.stride_hw, nullptr, d_y, nullptr, d_moments,
+                     moments_groups, det);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      return download<float>(d_moments, count);
+    };
+    const std::vector<float> fused = moments_of(false), det = moments_of(true), again = moments_of(true);
+    for (const float v : det) require(std::isfinite(v), tag + ": deterministic moments leave no element unwritten");
+    require(det == again, tag + ": deterministic moments repeat bit-exactly");
+    double delta = 0, norm = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const double d = double(det[i]) - double(fused[i]);
+      delta += d * d, norm += double(fused[i]) * double(fused[i]);
+    }
+    const double rel = norm > 0 ? std::sqrt(delta / norm) : std::sqrt(delta);
+    std::printf("  %-26s moments rel L2 %.3e over %d frames x %d groups (k/groups=%d)\n", tag.c_str(), rel, frames,
+                moments_groups, c.k / moments_groups);
+    // L20/sm_89 measures 7e-08..1.2e-06 over every case, worst on the k/groups == 4 ones.
+    require(rel < 1e-5, tag + ": deterministic moments must match the fused epilogue");
+    CUDA_CHECK(cudaFree(d_moments));
+  }
+
   std::vector<float> ms;
   cudaEvent_t begin, end;
   CUDA_CHECK(cudaEventCreate(&begin)), CUDA_CHECK(cudaEventCreate(&end));

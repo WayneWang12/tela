@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/launch.cuh"
@@ -275,6 +277,40 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   }
 }
 
+// Deterministic GroupNorm moments: a separate pass once the convolution has written `y`. One block per
+// (frame, group); each thread walks its slice in fixed index order and accumulates in double, followed by a
+// shared-memory tree reduction, so the result does not depend on block arrival order. The fused epilogue below
+// accumulates the same values with cross-block float atomicAdd, which is not reproducible run to run.
+__global__ void deterministic_moments_kernel(const __half* __restrict__ y, int hw, int k, int per_group,
+                                             float* __restrict__ out_moments) {
+  constexpr int threads = 256;
+  __shared__ double s_sum[threads], s_sq[threads];
+  const int frame = blockIdx.x, g = blockIdx.y, groups = gridDim.y;
+  const int col0 = g * per_group;
+  const std::size_t frame_base = std::size_t(frame) * hw * k;
+  double sum = 0.0, sq = 0.0;
+  for (long long idx = threadIdx.x; idx < (long long)hw * per_group; idx += threads) {
+    const int row = int(idx / per_group), c = int(idx % per_group);
+    const float v = __half2float(y[frame_base + std::size_t(row) * k + col0 + c]);
+    sum += double(v);
+    sq += double(v) * double(v);
+  }
+  s_sum[threadIdx.x] = sum, s_sq[threadIdx.x] = sq;
+  __syncthreads();
+  for (int step = threads / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < step) {
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + step];
+      s_sq[threadIdx.x] += s_sq[threadIdx.x + step];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const std::size_t at = (std::size_t(frame) * groups + g) * 2;
+    out_moments[at] = float(s_sum[0]);
+    out_moments[at + 1] = float(s_sq[0]);
+  }
+}
+
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
             float* out_moments, int out_groups, cudaStream_t stream) {
@@ -308,7 +344,13 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
       typename Kernel::EpilogueOutputOp::Params(1.f, 0.f));
   const typename Kernel::Params params(arguments);
 
+  // Deterministic by default; set TELA_DET_MOMENTS=0 to restore the fused non-deterministic epilogue.
+  static const bool det_moments = [] {
+    const char* v = std::getenv("TELA_DET_MOMENTS");
+    return !(v && *v && *v == '0');
+  }();
   const bool emit = out_moments != nullptr && out_groups > 0;
+  const bool emit_fused = emit && !det_moments;
   if (emit) {
     H3_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
              "convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
@@ -317,7 +359,7 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
   constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
   typename Kernel::ThreadblockSwizzle swizzle;
-  if (emit) {
+  if (emit_fused) {
     if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, true>>(smem);
     convolve_kernel<format, Tile, true><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   } else {
@@ -325,6 +367,11 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
     convolve_kernel<format, Tile, false><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   }
   CUDA_CHECK(cudaGetLastError());
+  if (emit && det_moments) {
+    deterministic_moments_kernel<<<dim3(in.n * z, out_groups), 256, 0, stream>>>(y, p * q, w.k, w.k / out_groups,
+                                                                                out_moments);
+    CUDA_CHECK(cudaGetLastError());
+  }
 }
 
 template <Format format, bool Fp16Acc = false>

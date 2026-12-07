@@ -275,9 +275,67 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   }
 }
 
+constexpr int k_moments_threads = 256;
+
+template <int Vec>
+__device__ __forceinline__ void accumulate_row(const __half* row, int per_group, float& sum, float& sq) {
+  using Load = std::conditional_t<Vec == 8, uint4, uint2>;
+  for (int c = 0; c < per_group; c += Vec) {
+    const Load raw = *reinterpret_cast<const Load*>(row + c);
+    const __half2* pair = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+    for (int i = 0; i < Vec / 2; ++i) {
+      const float2 v = __half22float2(pair[i]);
+      sum += v.x + v.y;
+      sq = fmaf(v.x, v.x, fmaf(v.y, v.y, sq));
+    }
+  }
+}
+
+// The fused epilogue reaches the same sums through cross-block float atomicAdd, so its result tracks block
+// arrival order and is not reproducible run to run. This pass re-reads what the epilogue stored to `y` and
+// sums it in a launch-independent order instead: one block per (frame, group), each thread owning whole rows.
+template <int Vec>
+__global__ void __launch_bounds__(k_moments_threads) moments_kernel(const __half* __restrict__ y, int rows_per_frame,
+                                                                    int k, int per_group,
+                                                                    float* __restrict__ out_moments) {
+  __shared__ float s_sum[k_moments_threads], s_sq[k_moments_threads];
+  const int lane = int(threadIdx.x);
+  const std::size_t base =
+      std::size_t(blockIdx.x) * rows_per_frame * k + std::size_t(blockIdx.y) * per_group;
+  float sum = 0.f, sq = 0.f;
+  for (int row = lane; row < rows_per_frame; row += k_moments_threads)
+    accumulate_row<Vec>(y + base + std::size_t(row) * k, per_group, sum, sq);
+  s_sum[lane] = sum, s_sq[lane] = sq;
+  __syncthreads();
+  for (int step = k_moments_threads / 2; step > 0; step >>= 1) {
+    if (lane < step) {
+      s_sum[lane] += s_sum[lane + step];
+      s_sq[lane] += s_sq[lane + step];
+    }
+    __syncthreads();
+  }
+  if (lane == 0) {
+    const std::size_t at = (std::size_t(blockIdx.x) * gridDim.y + blockIdx.y) * 2;
+    out_moments[at] = s_sum[0];
+    out_moments[at + 1] = s_sq[0];
+  }
+}
+
+void launch_moments(const __half* y, int frames, int rows_per_frame, int k, int groups, float* out_moments,
+                    cudaStream_t stream) {
+  const int per_group = k / groups;
+  const dim3 grid{unsigned(frames), unsigned(groups)};
+  if (per_group % 8 == 0)
+    moments_kernel<8><<<grid, k_moments_threads, 0, stream>>>(y, rows_per_frame, k, per_group, out_moments);
+  else
+    moments_kernel<4><<<grid, k_moments_threads, 0, stream>>>(y, rows_per_frame, k, per_group, out_moments);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
-            float* out_moments, int out_groups, cudaStream_t stream) {
+            float* out_moments, int out_groups, bool det_moments, cudaStream_t stream) {
   using Kernel = typename Tile::Kernel;
   using Element = typename Tile::Element;
   const Shape in = x.shape;
@@ -309,15 +367,15 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   const typename Kernel::Params params(arguments);
 
   const bool emit = out_moments != nullptr && out_groups > 0;
-  if (emit) {
+  const bool emit_fused = emit && !det_moments;
+  if (emit)
     H3_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
              "convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
-    CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
-  }
+  if (emit_fused) CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
   constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
   typename Kernel::ThreadblockSwizzle swizzle;
-  if (emit) {
+  if (emit_fused) {
     if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, true>>(smem);
     convolve_kernel<format, Tile, true><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   } else {
@@ -325,11 +383,12 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
     convolve_kernel<format, Tile, false><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   }
   CUDA_CHECK(cudaGetLastError());
+  if (emit && det_moments) launch_moments(y, in.n * z, p * q, w.k, out_groups, out_moments, stream);
 }
 
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
-              float* out_moments, int out_groups, cudaStream_t stream) {
+              float* out_moments, int out_groups, bool det_moments, cudaStream_t stream) {
   constexpr int bk = format == Format::int8 ? 64 : 32;
   const Shape in = x.shape;
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
@@ -337,7 +396,7 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   const int k = w.k, c = in.c;
   const bool wide = device_sms() >= 100;
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
-    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, det_moments, stream);
   };
 
   if (k < 64 || (m <= 256 && k >= 1024 && wide)) return run.template operator()<32, 64, 32, 32, 3>();
@@ -545,14 +604,15 @@ void finalize_moments(const float* moments, int frames, int groups, int count_pe
 }
 
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
-              const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups) {
+              const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups,
+              bool det_moments) {
   H3_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
   if (is_int8_format(format))
-    dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, det_moments, stream);
   else if (path == Path::fast)
-    dispatch<Format::fp16, true>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::fp16, true>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, det_moments, stream);
   else
-    dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, det_moments, stream);
 }
 
 }

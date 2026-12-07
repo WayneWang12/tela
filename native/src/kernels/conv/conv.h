@@ -48,9 +48,11 @@ std::size_t moments_bytes(int frames, int groups);
 void finalize_moments(const float* moments, int frames, int groups, int count_per_group, float eps, float* out,
                       cudaStream_t stream);
 
+// det_moments trades the fused atomicAdd epilogue for a separate fixed-order pass, which makes out_moments —
+// and every activation GroupNorm derives from them — reproducible across launches.
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
               const __half* residual, __half* y, cudaStream_t stream,
-              float* out_moments = nullptr, int out_groups = 0);
+              float* out_moments = nullptr, int out_groups = 0, bool det_moments = false);
 
 std::size_t weight_bytes(Format format, int k, int t, int r, int s, int c);
 Weight weight_at(Format format, void* memory, int k, int t, int r, int s, int c);

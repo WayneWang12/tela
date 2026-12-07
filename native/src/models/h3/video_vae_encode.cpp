@@ -204,7 +204,8 @@ void blend_tile_x(const std::vector<__half>& prev, std::vector<__half>& cur, int
 
 void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNorm* norm, conv::Pad pad, int stride_t,
               int stride_hw, const __half* residual, __half* y, const EncodeAct& act, cudaStream_t stream,
-              bool has_stats = false, bool emit_next_stats = false, bool use_fast_conv_path = false) {
+              bool has_stats = false, bool emit_next_stats = false, bool use_fast_conv_path = false,
+              bool det_moments = false) {
   const bool is_int8 = dc.format == conv::Format::int8_rot;
   const bool needs_prep = norm != nullptr || is_int8 || pad.front > 0 || pad.top > 0 || pad.bottom > 0 ||
                           pad.left > 0 || pad.right > 0 || dc.w.c != shape.c;
@@ -217,7 +218,8 @@ void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNo
                        k_groups, pad, dc.w.c, act.prep, stream);
   }
   conv::convolve(use_fast_conv_path ? conv::Path::fast : conv::Path::base, dc.format, in, dc.w, stride_t, stride_hw,
-                 residual, y, stream, emit_next_stats ? act.moments : nullptr, emit_next_stats ? k_groups : 0);
+                 residual, y, stream, emit_next_stats ? act.moments : nullptr, emit_next_stats ? k_groups : 0,
+                 det_moments);
   if (emit_next_stats) {
     const int oz = (in.shape.d - dc.w.t) / stride_t + 1;
     const int op = (in.shape.h - dc.w.r) / stride_hw + 1;
@@ -266,6 +268,7 @@ void stitch_chunk(const std::vector<std::vector<__half>>& raw_tiles, const Encod
 
 struct Encoder::Impl {
   EncodePrecision precision = EncodePrecision::fp16;
+  bool deterministic = false;
   std::size_t vram_budget_bytes = 0;
   std::vector<ConvSpec> convs;
   std::vector<NormSpec> norms;
@@ -378,7 +381,7 @@ struct Encoder::Impl {
     const bool use_int8_path = (precision == EncodePrecision::int8_levels01);
 
     run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, act.a.data, act, stream, false,
-             use_int8_path, use_int8_path);
+             use_int8_path, use_int8_path, deterministic);
     cur.c = 128;
     if (taps) taps->push_back(capture_tap("conv_in", act.a.data, cur, stream));
 
@@ -387,7 +390,7 @@ struct Encoder::Impl {
       for (int blk = 0; blk < k_blocks; ++blk) {
         const int c1 = block_conv1[lvl][blk], c2 = block_conv2[lvl][blk], sc = block_short[lvl][blk];
         run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path,
-                 use_int8_path, use_int8_path);
+                 use_int8_path, use_int8_path, deterministic);
         conv::Shape mid = cur;
         mid.c = dc[c1].w.k;
         const __half* residual = x;
@@ -398,7 +401,7 @@ struct Encoder::Impl {
         }
         const bool c2_feeds_norm = use_int8_path && ((blk + 1 < k_blocks) || (down_conv[lvl] < 0));
         run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, act, stream, use_int8_path,
-                 c2_feeds_norm, use_int8_path);
+                 c2_feeds_norm, use_int8_path, deterministic);
         cur = mid;
         if (taps)
           taps->push_back(capture_tap("down" + std::to_string(lvl) + ".block" + std::to_string(blk), x, cur, stream));
@@ -406,7 +409,7 @@ struct Encoder::Impl {
       if (down_conv[lvl] >= 0) {
         const int ds = down_conv[lvl], st = k_time_down[lvl], shw = k_space_down[lvl];
         run_conv(dc[ds], x, cur, nullptr, shw == 2 ? pad_down : conv::Pad{front, 0, 0, 0, 0}, st, shw, nullptr, h,
-                 act, stream, false, use_int8_path, use_int8_path);
+                 act, stream, false, use_int8_path, use_int8_path, deterministic);
         cur.d = (cur.d + front - dc[ds].w.t) / st + 1;
         cur.h = (cur.h + (shw == 2 ? 1 : 0) - dc[ds].w.r) / shw + 1;
         cur.w = (cur.w + (shw == 2 ? 1 : 0) - dc[ds].w.s) / shw + 1;
@@ -508,8 +511,10 @@ struct Encoder::Impl {
   }
 };
 
-Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision) : impl_(std::make_unique<Impl>()) {
+Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision, bool deterministic)
+    : impl_(std::make_unique<Impl>()) {
   impl_->precision = precision;
+  impl_->deterministic = deterministic;
   const Safetensors st(checkpoint);
   load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
   load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);

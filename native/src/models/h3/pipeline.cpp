@@ -113,8 +113,9 @@ bool same_loras(const std::vector<lora::File>& a, const std::vector<lora::File>&
 bool same_codecs(const model::Options& a, const model::Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
-         a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes;
+         a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.is_deterministic == b.is_deterministic &&
+         a.vae_decode_precision == b.vae_decode_precision && a.text_precision == b.text_precision &&
+         a.vram_budget_bytes == b.vram_budget_bytes;
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -146,6 +147,7 @@ std::string identity_of(const model::Options& o) {
                    o.video_vae.string() + "|" + o.video_vae_decode.string() + "|" + o.image_vae.string() + "|" +
                    o.audio_vae.string() + "|" + o.tokenizer.string();
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
+  if (o.is_deterministic) id += "|det=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
   static constexpr const char* k_text_tags[] = {"", "|text_int4=1", "|text=w4a8", "|text=nvfp4", "|text=nvfp4a8", "|text=bf16"};

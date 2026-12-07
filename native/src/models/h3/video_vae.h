@@ -29,7 +29,7 @@ struct EncodeTap {
 class Encoder {
  public:
   explicit Encoder(const std::filesystem::path& checkpoint,
-                   EncodePrecision precision = EncodePrecision::fp16);
+                   EncodePrecision precision = EncodePrecision::fp16, bool deterministic = false);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;

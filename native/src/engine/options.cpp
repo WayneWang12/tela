@@ -167,6 +167,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "encode-cache") { opts.is_cache = toggle(norm, value, false); return true; }
+  if (norm == "deterministic") { opts.is_deterministic = toggle(norm, value); return true; }
   if (norm == "preload-codecs") {
     opts.is_preload_codecs = toggle(norm, value);
     opts.has_explicit_preload_codecs = true;
@@ -220,11 +221,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 25> k_keys = {
+  static constexpr std::array<std::string_view, 26> k_keys = {
       "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
       "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
       "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg", "quant", "sampler",
-      "steps", "megapixels",
+      "steps", "megapixels", "deterministic",
   };
   return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
 }

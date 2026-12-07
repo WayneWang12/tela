@@ -612,6 +612,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |
 | `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` (picks `pin` for T2V/I2V and `average` for guided V2V), `warmup[:steps[:carry]]` (e.g. `warmup:4:5` sequential warm-up + joint MultiDiffusion polish), `pin[:carry]`, or `average` |
 | `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
+| `--deterministic <on\|off>` | `off` | Reproduce a render bit-exactly across runs: the Video VAE encoder derives its GroupNorm moments in a fixed order instead of through the fused cross-block `atomicAdd` epilogue, whose result tracks block arrival order. Without it any render that encodes an image or video (`--ref`, `--first-frame`, `--last-frame`, guides) varies launch to launch; pure T2V/T2I is already reproducible. Costs one extra reduction pass per conv output and keys the encode cache separately |
 | `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
 | `--device <idx>` | `0` | CUDA GPU index |
 

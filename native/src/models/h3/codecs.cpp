@@ -313,7 +313,8 @@ struct Codecs::Impl {
     return ensure_slot(video_enc, [&] {
       check_file(paths.video_vae, "video VAE encoder");
       auto loaded = std::make_unique<vae::Encoder>(
-          paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
+          paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16,
+          paths.is_deterministic);
       loaded->set_vram_budget(vram_budget);
       return loaded;
     });

@@ -49,8 +49,11 @@ namespace {
 using parse::fail;
 using parse::number;
 
+// Keep in sync with spark::max_node_rows_unsupervised in kernels/attn/spark/reblock.cu: the planner sorts a
+// whole fanout-16 node in one block's shared memory, so the sparse ceiling is fanout * rows-per-node.
+constexpr int max_node_rows_unsupervised_rows = 12416;
 constexpr int k_spark_min_sparse_rows = 17 * attn::tile;
-constexpr int k_spark_max_sparse_rows = 16 * 8192;
+constexpr int k_spark_max_sparse_rows = 16 * max_node_rows_unsupervised_rows;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {

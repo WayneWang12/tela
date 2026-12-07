@@ -25,7 +25,7 @@ constexpr int landmarks = 32;
 constexpr int fanout = 16;
 constexpr int directions = fanout - 1;
 constexpr int max_node_rows = 4096;
-constexpr int max_node_rows_unsupervised = 8192;
+constexpr int max_node_rows_unsupervised = 12416;
 constexpr int route_smem_max_tokens = 90000;
 constexpr int big_level_threads = 1024, small_level_threads = 256, tiny_level_threads = 128;
 constexpr int root_threads = 1024;

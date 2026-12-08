@@ -1097,6 +1097,12 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   r.fwd_str("ref_cache", "\"off\", \"auto\", \"dna\", or \"dna:<steps>\" (e.g. \"dna:0,3\")", job.options);
   r.fwd_str("first_frame", "a path string", job.options);
   r.fwd_str("last_frame", "a path string", job.options);
+  r.fwd_str("canvas", "a path string", job.options);
+  if (const auto* v = r.field("denoise")) {
+    if (!v->is_number() || !(v->get<double>() > 0.0 && v->get<double>() <= 1.0))
+      throw BadRequest("'denoise' must be a finite number in (0, 1]", "denoise");
+    job.options.push_back("denoise=" + std::to_string(v->get<double>()));
+  }
   if (const auto* v = r.field("remake")) {
     if (v->is_boolean()) job.options.push_back(std::string("remake=") + (v->get<bool>() ? "on" : "off"));
     else if (v->is_string()) job.options.push_back("remake=" + v->get<std::string>());
@@ -1265,9 +1271,15 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
   if (!j.is_object()) throw BadRequest("request body must be a JSON object");
   for (const char* key : {"image", "ref", "input_reference"}) {
     if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
-      if (it->is_string() && !it->get_ref<const std::string&>().empty())
-        refs_out.push_back(resolve_inline_ref(it->get_ref<const std::string&>(), tmp_dir, seq, tracked));
-      else throw BadRequest(std::string("'") + key + "' must be a non-empty string", key);
+      // These are the singular spellings, but a request with several pictures under one of them is
+      // asking for the same thing `refs` asks for, so an array is read rather than refused.
+      const auto one = [&](const nlohmann::json& item) {
+        if (!item.is_string() || item.get_ref<const std::string&>().empty())
+          throw BadRequest(std::string("'") + key + "' must be a non-empty string, or an array of them", key);
+        refs_out.push_back(resolve_inline_ref(item.get_ref<const std::string&>(), tmp_dir, seq, tracked));
+      };
+      if (it->is_array()) for (const auto& item : *it) one(item);
+      else one(*it);
     }
   }
   for (const char* key : {"images", "videos", "audios"}) {

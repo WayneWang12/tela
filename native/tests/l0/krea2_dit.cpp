@@ -86,6 +86,85 @@ void warm_up_cublas() {
   CUDA_CHECK(cudaFree(y));
 }
 
+// The edit forward: reference pictures appended to the image span, at frame index `i + 1` of the
+// rotation and conditioned at a timestep of zero. The grids come out of the fixture's own position
+// ids rather than being restated here, so a fixture built on different grids still tests this.
+void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const krea2::Weights& w,
+                         Heap& heap, const nn::Tensor<__nv_bfloat16>& text, int text_rows,
+                         const krea2::Grid& target_grid, const __nv_bfloat16* time_dev,
+                         cudaStream_t stream) {
+  const std::vector<float> ids = read_floats(st, "ref.input.position_ids");
+  require(ids.size() % 3 == 0, "the fixture's position ids are (row, 3)");
+  const std::size_t rows = ids.size() / 3;
+
+  // Every row whose frame index is `f > 0` belongs to reference `f - 1`; its grid is the extent of
+  // the row and column that row carries.
+  std::vector<krea2::Grid> ref_grids;
+  for (std::size_t r = 0; r < rows; ++r) {
+    const int frame = int(ids[r * 3 + 0]);
+    if (frame <= 0) continue;
+    if (int(ref_grids.size()) < frame) ref_grids.resize(std::size_t(frame));
+    krea2::Grid& g = ref_grids[std::size_t(frame - 1)];
+    g.height = std::max(g.height, int(ids[r * 3 + 1]) + 1);
+    g.width = std::max(g.width, int(ids[r * 3 + 2]) + 1);
+  }
+  require(!ref_grids.empty(), "the fixture carries a reference span");
+
+  const krea2::Layout layout = krea2::Layout::plan(text_rows, target_grid, ref_grids);
+  std::printf("  refs          : %zu grids, %d reference rows, joint %d\n", ref_grids.size(),
+              layout.ref_rows(), layout.rows());
+  require(layout.rows() == int(rows), "the layout's joint length matches the fixture's ids");
+
+  // The target's latents and the references' go through the same projection, so they arrive as one
+  // run of rows with the references after the target.
+  const int image_rows = target_grid.tokens();
+  std::vector<__nv_bfloat16> image = narrow(read_floats(st, "input.hidden_states"));
+  const std::vector<__nv_bfloat16> refs = narrow(read_floats(st, "ref.input.ref_tokens"));
+  image.insert(image.end(), refs.begin(), refs.end());
+  __nv_bfloat16* image_dev = upload(heap, image, stream);
+
+  auto* joint_dev = static_cast<__nv_bfloat16*>(
+      heap.alloc(std::size_t(layout.rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
+  const std::size_t pack_scratch = std::max<std::size_t>(krea2::pack_scratch_bytes(cfg, w, layout), 256);
+  void* pack_mem = heap.alloc(pack_scratch, 256);
+  nn::Ctx pc = nn::Ctx::over(pack_mem, pack_scratch, stream);
+  krea2::pack(pc, cfg, w, layout, {text.data, text_rows, cfg.hidden},
+              {image_dev, image_rows + layout.ref_rows(), cfg.patch_elems()},
+              {joint_dev, layout.rows(), cfg.hidden});
+
+  const std::vector<__nv_bfloat16> zero_host = krea2::time_embedding(cfg, 0.f);
+  __nv_bfloat16* zero_dev = upload(heap, zero_host, stream);
+  const std::vector<float2> rope_host = krea2::rope_table(cfg, layout);
+  float2* rope_dev = upload(heap, rope_host, stream);
+
+  const std::size_t scratch = krea2::scratch_bytes(cfg, w, layout);
+  void* scratch_dev = heap.alloc(scratch, 256);
+  auto* out_dev = static_cast<__nv_bfloat16*>(heap.alloc(
+      std::size_t(image_rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
+
+  nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
+  krea2::forward(c, cfg, w, layout, time_dev, zero_dev, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
+                 {out_dev, image_rows, cfg.patch_elems()});
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<float> want = read_floats(st, "ref.output.sample");
+  const std::vector<__nv_bfloat16> got =
+      download(out_dev, std::size_t(image_rows) * std::size_t(cfg.patch_elems()));
+  require(want.size() == got.size(), "the edit output is the target's shape, not the joint one");
+
+  const Err all = compare(got, want);
+  std::printf("  forward+refs  : rel_l2=%.4e worst=%.4e (scratch %.2f MiB)\n", all.rel_l2, all.worst,
+              double(scratch) / double(1u << 20));
+  require(std::isfinite(all.rel_l2) && all.rel_l2 < 2e-2,
+          "the edit velocity matches the fp32 reference (rel_l2 " + std::to_string(all.rel_l2) + ")");
+
+  // A reference span that changed nothing would let a port that ignored it pass this.
+  const Err moved = compare(got, read_floats(st, "nopad.output.sample"));
+  require(moved.rel_l2 > 1e-2,
+          "the reference span moved the output away from the plain forward (rel_l2 " +
+              std::to_string(moved.rel_l2) + ")");
+}
+
 void test_forward_matches_reference(const std::filesystem::path& fixture) {
   warm_up_cublas();
   const Safetensors st(fixture);
@@ -191,6 +270,8 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
   // accumulated error over four blocks, not an implementation tolerance.
   require(std::isfinite(all.rel_l2) && all.rel_l2 < 2e-2,
           "the velocity matches the fp32 reference (rel_l2 " + std::to_string(all.rel_l2) + ")");
+
+  test_reference_span(st, cfg, w, heap, text, text_rows, layout.grid, time_dev, stream);
 
   CUDA_CHECK(cudaStreamDestroy(stream));
 }

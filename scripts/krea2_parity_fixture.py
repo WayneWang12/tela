@@ -23,6 +23,7 @@ import re
 import struct
 
 import torch
+import torch.nn.functional as F
 from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
 from safetensors.torch import save_file
 
@@ -61,6 +62,10 @@ CFG = dict(
 LATENT_H, LATENT_W = 4, 6
 TEXT_LEN, TEXT_VALID = 7, 5
 
+# Two reference pictures on deliberately different grids, neither of them the target's: a packing
+# that assumed one shape, or that reused the target's, would still pass against a single square ref.
+REF_GRIDS = ((3, 5), (2, 2))
+
 
 def position_ids(text_len, image_len):
     """Text rows carry no position; image rows carry the (t, h, w) latent-grid coordinate."""
@@ -68,6 +73,47 @@ def position_ids(text_len, image_len):
     ids[text_len:, 1] = torch.arange(LATENT_H).repeat_interleave(LATENT_W).float()
     ids[text_len:, 2] = torch.arange(LATENT_W).repeat(LATENT_H).float()
     return ids
+
+
+def ref_position_ids(text_len, image_len, ref_grids):
+    """The reference span's rotary coordinates: each reference sits at frame index `i + 1` with its
+    own height/width grid counted from zero, which is what tells it apart from the target when the
+    two grids overlap."""
+    rows = [position_ids(text_len, image_len)]
+    for index, (h, w) in enumerate(ref_grids):
+        ids = torch.zeros(h * w, 3, dtype=torch.float32)
+        ids[:, 0] = float(index + 1)
+        ids[:, 1] = torch.arange(h).repeat_interleave(w).float()
+        ids[:, 2] = torch.arange(w).repeat(h).float()
+        rows.append(ids)
+    return torch.cat(rows, dim=0)
+
+
+def forward_with_refs(model, hidden, ref_tokens, encoder, timestep, ids, split):
+    """The reference implementation's edit forward, built out of the stock modules.
+
+    Nothing here is reimplemented: the block's modulation already broadcasts over the sequence, so
+    handing it a per-token table instead of a per-batch one is all that conditioning the reference
+    span at t = 0 takes. The target span keeps the step's own timestep, and the final layer sees
+    that timestep for every row because the reference rows are dropped before it matters."""
+    temb = model.time_embed(timestep, dtype=hidden.dtype)
+    temb_mod = model.time_mod_proj(F.gelu(temb, approximate="tanh"))
+    zero = model.time_embed(torch.zeros_like(timestep), dtype=hidden.dtype)
+    zero_mod = model.time_mod_proj(F.gelu(zero, approximate="tanh"))
+
+    text = model.txt_in(model.text_fusion(encoder, attention_mask=None))
+    image = model.img_in(torch.cat([hidden, ref_tokens], dim=1))
+    h = torch.cat([text, image], dim=1)
+    total = h.shape[1]
+    per_token = torch.cat(
+        [temb_mod.expand(-1, split, -1), zero_mod.expand(-1, total - split, -1)], dim=1
+    )
+
+    rotary = model.rotary_emb(ids)
+    for block in model.transformer_blocks:
+        h = block(h, per_token, rotary, None)
+    h = h[:, text.shape[1] :]
+    return model.final_layer(h, temb)[:, : hidden.shape[1]]
 
 
 def build_inputs(device):
@@ -268,8 +314,29 @@ def main():
     nopad["nopad.input.encoder_hidden_states"] = trimmed
     nopad["nopad.input.position_ids"] = trimmed_ids
     captured.clear()
+
+    # The edit run: the same target and prompt with two reference pictures appended at t = 0.
+    ref_len = sum(h * w for h, w in REF_GRIDS)
+    ref_gen = torch.Generator(device="cpu").manual_seed(99)
+    ref_tokens = torch.randn(1, ref_len, CFG["in_channels"], generator=ref_gen).to(device)
+    ref_ids = ref_position_ids(TEXT_VALID, LATENT_H * LATENT_W, REF_GRIDS).to(device)
+    split = TEXT_VALID + LATENT_H * LATENT_W
+    with torch.no_grad():
+        ref_out = forward_with_refs(model, hidden, ref_tokens, trimmed, timestep, ref_ids, split)
+    ref_capture = {f"ref.{k}": v for k, v in captured.items()}
+    ref_capture["ref.output.sample"] = ref_out
+    ref_capture["ref.input.ref_tokens"] = ref_tokens
+    ref_capture["ref.input.position_ids"] = ref_ids
+    captured.clear()
+
+    # A reference span that changed nothing would make the whole fixture vacuous.
+    moved = (ref_out - nopad_out).abs().max().item()
+    print(f"reference span moved the output by absmax {moved:.3e} against {scale:.3e}")
+    if moved < 1e-3 * max(scale, 1.0):
+        raise SystemExit("the reference span did not change the output; the fixture proves nothing")
     captured.update(padded)
     captured.update(nopad)
+    captured.update(ref_capture)
 
     flat = to_flat(model.state_dict())
     if args.check:
@@ -298,6 +365,7 @@ def main():
         "latent_w": str(LATENT_W),
         "text_len": str(TEXT_LEN),
         "text_valid": str(TEXT_VALID),
+        "ref_grids": json.dumps([list(g) for g in REF_GRIDS]),
     }
     save_file(tensors, args.out, metadata=meta)
 

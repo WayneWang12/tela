@@ -52,6 +52,12 @@ __global__ void step_euler_kernel(const float* __restrict__ denoised, float* __r
   }
 }
 
+__global__ void advance_kernel(float* __restrict__ x, const float* __restrict__ velocity, std::size_t floats,
+                               float dt) {
+  const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (i < floats) x[i] = __fmaf_rn(dt, velocity[i], x[i]);
+}
+
 __global__ void cfg_combine_kernel(float* __restrict__ cond, const float* __restrict__ uncond, float cfg_scale,
                                    std::size_t floats) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
@@ -93,6 +99,12 @@ void lcm(const float* denoised, const float* step_noise, float* x, std::size_t f
   if (sigma_next <= 0.f) return copy_floats(denoised, x, floats, stream);
   if (floats == 0) return;
   step_lcm_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(denoised, step_noise, x, floats, sigma_next);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void advance(float* x, const float* velocity, std::size_t floats, float dt, cudaStream_t stream) {
+  if (floats == 0 || dt == 0.f) return;
+  advance_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(x, velocity, floats, dt);
   CUDA_CHECK(cudaGetLastError());
 }
 

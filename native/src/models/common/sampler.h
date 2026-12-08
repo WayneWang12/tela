@@ -21,6 +21,11 @@ void mask_output(const float* clean, const float* mask, float* denoised, std::si
 void lcm(const float* denoised, const float* step_noise, float* x, std::size_t floats, float sigma_next,
          cudaStream_t stream);
 void euler(const float* denoised, float* x, std::size_t floats, float sigma, float sigma_next, cudaStream_t stream);
+
+// `x += dt * velocity`, the flow-matching Euler step for a model that predicts the velocity rather
+// than the clean sample. At the last step `dt == -sigma`, which lands exactly on the clean sample,
+// so the schedule needs no special case for it.
+void advance(float* x, const float* velocity, std::size_t floats, float dt, cudaStream_t stream);
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
 
 }

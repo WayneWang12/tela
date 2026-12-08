@@ -26,4 +26,13 @@ class Tokenizer {
   std::vector<std::pair<std::string, std::int32_t>> added_;
 };
 
+// Is this a directory tela can tokenize out of?
+bool is_tokenizer_dir(const std::filesystem::path& dir);
+
+// Where the bundled `qwen2-tokenizer` lives: next to the executable, under a model root's
+// `text_encoders/`, or in the source tree. `given` short-circuits it and is checked rather than
+// searched, so a wrong `--tokenizer` says so instead of silently falling back.
+std::filesystem::path find_tokenizer_dir(const std::filesystem::path& given,
+                                         const std::filesystem::path& models, bool has_explicit_models);
+
 }

@@ -166,6 +166,7 @@ h3_apply_warnings(h3_nn)
 
 add_library(h3_common STATIC
   src/models/common/graph.cpp
+  src/models/common/noise.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -239,6 +240,24 @@ target_link_libraries(h3_qwen3vl PUBLIC h3_common)
 target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_qwen3vl)
 
+add_library(h3_qwenimage STATIC
+  src/models/qwenimage/config.cpp
+  src/models/qwenimage/dit.cpp
+  src/models/qwenimage/kernels/joint.cu
+  src/models/qwenimage/kernels/latent.cu
+  src/models/qwenimage/kernels/modulation.cu
+  src/models/qwenimage/kernels/vae_kernels.cu
+  src/models/qwenimage/layout.cpp
+  src/models/qwenimage/pipeline.cpp
+  src/models/qwenimage/prompt_format.cpp
+  src/models/qwenimage/schedule.cpp
+  src/models/qwenimage/vae.cpp
+  src/models/qwenimage/vae_config.cpp
+  src/models/qwenimage/weights.cpp
+)
+target_link_libraries(h3_qwenimage PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
+h3_apply_warnings(h3_qwenimage)
+
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -295,7 +314,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_qwenimage h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -486,6 +505,11 @@ if(H3_TESTS)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
+  h3_add_test(cpu noise tests/cpu/noise.cpp h3_common)
+  h3_add_test(cpu qwenimage_config tests/cpu/qwenimage_config.cpp h3_qwenimage h3_core)
+  h3_add_test(cpu qwenimage_layout tests/cpu/qwenimage_layout.cpp h3_qwenimage h3_core)
+  h3_add_test(cpu qwenimage_prompt tests/cpu/qwenimage_prompt.cpp h3_qwenimage)
+  h3_add_test(cpu qwenimage_schedule tests/cpu/qwenimage_schedule.cpp h3_qwenimage)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
@@ -508,6 +532,8 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp h3_kernels)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
+  h3_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp h3_qwenimage)
+  h3_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp h3_qwenimage)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)
   h3_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp h3_kernels)

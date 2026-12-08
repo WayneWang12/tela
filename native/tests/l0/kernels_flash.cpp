@@ -146,10 +146,12 @@ std::vector<double> run_fp64_oracle(const HostCase& c) {
 
   std::vector<double> q64, k64, v64, pq64, pk64, pv64;
   prep_all(c.qkv, c.rows, c.rope, q64, k64, v64);
-  if (c.prefix_rows > 0 && c.mask == flash::Mask::causal) prep_all(c.prefix_qkv, c.prefix_rows, c.prefix_rope, pq64, pk64, pv64);
+  if (c.prefix_rows > 0) prep_all(c.prefix_qkv, c.prefix_rows, c.prefix_rope, pq64, pk64, pv64);
 
   std::vector<double> out(std::size_t(c.rows) * c.q_heads * D, 0.0);
-  const int P = (c.mask == flash::Mask::causal) ? c.prefix_rows : 0;
+  // Every query row sees the whole prefix under both masks; `causal` additionally walks its own segment
+  // diagonally, which `k_end` below handles.
+  const int P = c.prefix_rows;
 
   for (std::size_t s = 0; s + 1 < segs.size(); ++s) {
     const int sb = segs[s], se = segs[s + 1], slen = se - sb;
@@ -361,6 +363,16 @@ void test_builtin_oracles() {
                    1.5e-2});
   specs.push_back({"builtin_noprep_64",
                    make_random_case(105, 133, 8, 8, 64, false, flash::Norm::none, 0.f, 0, flash::Mask::full, {0, 133}),
+                   1.5e-2});
+  // Block-causal decode and prefill: an always-visible prefix under `full`, the shape Qwen-Image 2.1 needs
+  // (head_dim 128, weighted QK-norm, one rope pair per two channels).
+  specs.push_back({"builtin_blockcausal_prefix",
+                   make_random_case(106, 197, 32, 32, 128, false, flash::Norm::rms_weight, 1e-6f, 64,
+                                    flash::Mask::full, {0, 197}, 83),
+                   1.5e-2});
+  specs.push_back({"builtin_blockcausal_segs_prefix",
+                   make_random_case(107, 211, 16, 16, 128, false, flash::Norm::rms_weight, 1e-6f, 64,
+                                    flash::Mask::full, {0, 53, 54, 211}, 61),
                    1.5e-2});
 
   for (const auto& sp : specs) {

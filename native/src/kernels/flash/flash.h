@@ -43,7 +43,13 @@ struct Args {
   int segment_count = 1;
   const __nv_bfloat16* prefix = nullptr;
   int prefix_rows = 0;
+  // Rows per head in the prefix buffer, when `prefix_rows` is only a leading part of it. Zero means
+  // the buffer holds exactly `prefix_rows` rows per head.
+  int prefix_stride = 0;
   __nv_bfloat16* kv_out = nullptr;
+  // Run only the norm/rope/kv_out pass and leave the attention to later calls that reuse the
+  // prepared q and k. A block-causal prefill prepares once, then attends once per segment.
+  bool prepare_only = false;
 
   __nv_bfloat16* out = nullptr;
 
@@ -78,9 +84,10 @@ struct Args {
     segment_count = count;
     return *this;
   }
-  Args& prefix_kv(const __nv_bfloat16* p, int r) noexcept {
+  Args& prefix_kv(const __nv_bfloat16* p, int r, int stride = 0) noexcept {
     prefix = p;
     prefix_rows = r;
+    prefix_stride = stride;
     return *this;
   }
   Args& write_kv(__nv_bfloat16* dst) noexcept {

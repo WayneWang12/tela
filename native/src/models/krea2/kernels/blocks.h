@@ -58,7 +58,7 @@ namespace patch {
 // grid is in tokens, so the latent plane is `patch * height` by `patch * width`.
 void fold(const float* latent, int channels, int patch, int height, int width, __nv_bfloat16* tokens,
           cudaStream_t stream);
-void unfold(const __nv_bfloat16* tokens, int channels, int patch, int height, int width, float* latent,
+void unfold(const float* tokens, int channels, int patch, int height, int width, float* latent,
             cudaStream_t stream);
 
 }

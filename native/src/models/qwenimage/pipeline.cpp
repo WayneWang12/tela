@@ -8,6 +8,7 @@
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
+#include "models/common/cast.h"
 #include "models/common/fit.h"
 #include "models/common/noise.h"
 #include "models/common/tokenizer.h"
@@ -449,7 +450,7 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     const bool prefill = step == 0;
     const __nv_bfloat16* time_dev = time_all + std::size_t(step) * time_elems;
     step_begin.record(stream);
-    latent::narrow(state, target_floats, target_latents, stream);
+    cast::narrow(state, target_floats, target_latents, stream);
 
     for (Pass& pass : passes) {
       const int rows = prefill ? pass.plan.rows : target_rows;
@@ -464,7 +465,7 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
       // Prefill returns the whole joint sequence and only the target's rows are a velocity.
       const __nv_bfloat16* velocity_rows =
           prefill ? out_dev + std::size_t(pass.plan.prefix_rows) * std::size_t(cfg.patch_elems()) : out_dev;
-      latent::widen(velocity_rows, target_floats, pass.velocity, stream);
+      cast::widen(velocity_rows, target_floats, pass.velocity, stream);
     }
     if (do_cfg)
       h3::model::steps::cfg_combine(velocity, passes[1].velocity, cfg_scale, target_floats, stream);

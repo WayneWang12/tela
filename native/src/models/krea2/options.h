@@ -1,0 +1,39 @@
+#pragma once
+
+#include "engine/options.h"
+
+#include <filesystem>
+#include <string_view>
+
+namespace h3::models::krea2 {
+
+// Bare filenames resolve under `<model root>/<folder>/`; a path is taken as given.
+inline constexpr std::string_view k_dit_turbo_file = "krea2_turbo_bf16.safetensors";
+// A 4B Qwen3-VL, tapped at twelve of its layers rather than read at the last one.
+inline constexpr std::string_view k_text_bf16_file = "qwen3vl_4b_bf16.safetensors";
+// Wan 2.1's autoencoder, which this family shares with the first Qwen-Image.
+inline constexpr std::string_view k_vae_file = "qwen_image_vae.safetensors";
+
+// The turbo checkpoint's own defaults: a megapixel, eight steps, and no guidance -- it is
+// distilled, so the reference sets `guidance_scale` to zero and runs one pass per step.
+inline constexpr double k_default_megapixels = 1.0;
+inline constexpr int k_default_steps = 8;
+inline constexpr float k_default_cfg = 1.0f;
+
+struct Options : engine::Options {
+  Options() {
+    text_encoder = k_text_bf16_file;
+    sampler_name = "euler";
+  }
+
+  std::filesystem::path vae = k_vae_file;
+  // Krea 2 ships a base model and a distilled one, identical in architecture, and they warp the
+  // sigma ramp differently: the distilled one fixes its shift where the base reads it off the token
+  // count. Nothing in the checkpoint says which it is, so it is an option, defaulted to the turbo
+  // weights tela resolves by default.
+  bool distilled = true;
+};
+
+Options resolve(const engine::Options& base);
+
+}

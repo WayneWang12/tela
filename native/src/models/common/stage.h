@@ -37,6 +37,11 @@ struct Stacked {
 // into the half-split the flash kernel rotates, and `zero_centered` folds in the `+1` that a
 // zero-centered RMS norm's checkpoint leaves out. Both keep a host copy alive in `owned` until the
 // batch has been uploaded.
+//
+// Everything here lands on the device as bf16, which is what these families compute in. A bf16
+// tensor goes up as a straight slice of the file; an f32 one is narrowed on the host first, since
+// checkpoints routinely keep the small tensors -- norms, modulation tables, the embedding and head
+// projections -- in full precision while the large GEMM weights are already bf16.
 struct Staging {
   const Safetensors& st;
   Heap& heap;
@@ -60,6 +65,7 @@ struct Staging {
 
  private:
   std::vector<__nv_bfloat16> fold_zero_centered(const std::string& name, std::int64_t elems);
+  std::vector<__nv_bfloat16> narrow(const std::string& name, const TensorView& view);
   const __nv_bfloat16* adopt(std::vector<__nv_bfloat16>&& host);
 };
 

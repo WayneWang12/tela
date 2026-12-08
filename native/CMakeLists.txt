@@ -167,6 +167,7 @@ h3_apply_warnings(h3_nn)
 add_library(h3_common STATIC
   src/models/common/graph.cpp
   src/models/common/noise.cpp
+  src/models/common/cast.cu
   src/models/common/schedule.cpp
   src/models/common/stage.cpp
   src/models/common/sampler.cu
@@ -272,6 +273,8 @@ add_library(h3_krea2 STATIC
   src/models/krea2/kernels/blocks.cu
   src/models/krea2/layout.cpp
   src/models/krea2/prompt_format.cpp
+  src/models/krea2/options.cpp
+  src/models/krea2/pipeline.cpp
   src/models/krea2/schedule.cpp
   src/models/krea2/vae.cpp
   src/models/krea2/weights.cpp
@@ -335,7 +338,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_qwenimage h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_qwenimage h3_krea2 h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)

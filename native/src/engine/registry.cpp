@@ -3,6 +3,7 @@
 #include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
+#include "models/krea2/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwenimage/pipeline.h"
 
@@ -28,6 +29,7 @@ std::span<const Family> builtin_families() {
   static const Family k_families[] = {
       models::h3::family(),
       models::qwenimage::family(),
+      models::krea2::family(),
   };
   return k_families;
 }

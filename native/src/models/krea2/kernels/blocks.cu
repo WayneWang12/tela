@@ -60,7 +60,7 @@ __global__ void fold_kernel(const float* __restrict__ latent, int channels, int 
       latent[std::size_t(channel) * plane + std::size_t(row) * std::size_t(width) * patch + col]);
 }
 
-__global__ void unfold_kernel(const __nv_bfloat16* __restrict__ tokens, int channels, int patch,
+__global__ void unfold_kernel(const float* __restrict__ tokens, int channels, int patch,
                               int height, int width, float* __restrict__ latent) {
   const int square = patch * patch;
   const int elems = channels * square;
@@ -75,7 +75,7 @@ __global__ void unfold_kernel(const __nv_bfloat16* __restrict__ tokens, int chan
   const int col = int(token % std::size_t(width)) * patch + pj;
   const std::size_t plane = std::size_t(height) * patch * std::size_t(width) * patch;
   latent[std::size_t(channel) * plane + std::size_t(row) * std::size_t(width) * patch + col] =
-      __bfloat162float(tokens[i]);
+      tokens[i];
 }
 
 __global__ void project_layers_kernel(const __nv_bfloat16* __restrict__ tapped,
@@ -170,7 +170,7 @@ void fold(const float* latent, int channels, int patch, int height, int width, _
   CUDA_CHECK(cudaGetLastError());
 }
 
-void unfold(const __nv_bfloat16* tokens, int channels, int patch, int height, int width, float* latent,
+void unfold(const float* tokens, int channels, int patch, int height, int width, float* latent,
             cudaStream_t stream) {
   const std::size_t total =
       std::size_t(height) * std::size_t(width) * std::size_t(channels) * std::size_t(patch * patch);

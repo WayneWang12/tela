@@ -6,17 +6,26 @@
 namespace h3::stage {
 namespace {
 
-const TensorView& bf16_only(const Safetensors& st, const std::string& name, const TensorView& view) {
-  if (view.dtype != Dtype::bf16)
-    throw std::runtime_error(st.path().string() + ": " + name + " is " + dtype_name(view.dtype) +
-                             ", this family loads bf16 weights");
-  return view;
+std::size_t elems_of(const TensorView& view) {
+  std::size_t count = 1;
+  for (std::int64_t d : view.shape) count *= std::size_t(d);
+  return count;
 }
 
+}
+
+// An f32 tensor is read and narrowed here rather than sliced, so the device only ever sees bf16.
+std::vector<__nv_bfloat16> Staging::narrow(const std::string& name, const TensorView& view) {
+  std::vector<float> raw(elems_of(view));
+  read_into(st, name, raw.data(), raw.size());
+  std::vector<__nv_bfloat16> out(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) out[i] = __float2bfloat16_rn(raw[i]);
+  return out;
 }
 
 void* Staging::carve(const std::string& name, std::initializer_list<std::int64_t> shape) {
-  const TensorView& view = bf16_only(st, name, expect_float(st, name, shape));
+  const TensorView& view = expect_float(st, name, shape);
+  if (view.dtype != Dtype::bf16) return const_cast<__nv_bfloat16*>(adopt(narrow(name, view)));
   void* dst = heap.alloc(view.bytes, k_align_bytes);
   batch.push_back({dst, st.slice(view)});
   return dst;
@@ -45,11 +54,21 @@ nn::Linear Staging::rope_linear(const std::string& name, std::int64_t rows, std:
 // reason the fused kernel can read them as a single plane.
 Stacked Staging::stacked(const std::string& first, const std::string& second, std::int64_t rows,
                          std::int64_t cols) {
-  const TensorView& a = bf16_only(st, first, expect_float(st, first, {rows, cols}));
-  const TensorView& b = bf16_only(st, second, expect_float(st, second, {rows, cols}));
-  auto* base = static_cast<std::byte*>(heap.alloc(a.bytes + b.bytes, k_align_bytes));
-  batch.push_back({base, st.slice(a)});
-  batch.push_back({base + a.bytes, st.slice(b)});
+  const TensorView& a = expect_float(st, first, {rows, cols});
+  const TensorView& b = expect_float(st, second, {rows, cols});
+  const std::size_t half = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
+  std::byte* base = nullptr;
+  if (a.dtype == Dtype::bf16 && b.dtype == Dtype::bf16) {
+    base = static_cast<std::byte*>(heap.alloc(2 * half, k_align_bytes));
+    batch.push_back({base, st.slice(a)});
+    batch.push_back({base + half, st.slice(b)});
+  } else {
+    // One host buffer so the two halves stay contiguous, which is the whole point of stacking them.
+    std::vector<__nv_bfloat16> both = narrow(first, a);
+    const std::vector<__nv_bfloat16> rest = narrow(second, b);
+    both.insert(both.end(), rest.begin(), rest.end());
+    base = reinterpret_cast<std::byte*>(const_cast<__nv_bfloat16*>(adopt(std::move(both))));
+  }
 
   auto view = [&](void* at, std::int64_t r) {
     nn::Linear out{};
@@ -59,7 +78,7 @@ Stacked Staging::stacked(const std::string& first, const std::string& second, st
     out.format = linear::Format::bf16;
     return out;
   };
-  return {view(base, 2 * rows), view(base, rows), view(base + a.bytes, rows)};
+  return {view(base, 2 * rows), view(base, rows), view(base + half, rows)};
 }
 
 const __nv_bfloat16* Staging::vector(const std::string& name, std::int64_t elems) {
@@ -86,15 +105,19 @@ const __nv_bfloat16* Staging::adopt(std::vector<__nv_bfloat16>&& host) {
 const __nv_bfloat16* Staging::rope_paired(const std::string& name, std::int64_t rows,
                                           std::int64_t cols, int head_dim) {
   const TensorView& view =
-      bf16_only(st, name, cols == 1 ? expect_float(st, name, {rows}) : expect_float(st, name, {rows, cols}));
+      cols == 1 ? expect_float(st, name, {rows}) : expect_float(st, name, {rows, cols});
   if (rows % head_dim != 0)
     throw std::runtime_error(st.path().string() + ": " + name + " has " + std::to_string(rows) +
                              " rows, not a whole number of heads of " + std::to_string(head_dim));
 
   const std::size_t width = std::size_t(cols);
   const int half = head_dim / 2;
-  std::vector<__nv_bfloat16> dst(view.bytes / sizeof(__nv_bfloat16));
-  const auto* src = reinterpret_cast<const __nv_bfloat16*>(view.data);
+  // The permutation reads bf16, so an f32 checkpoint is narrowed before it is reordered.
+  const std::vector<__nv_bfloat16> narrowed =
+      view.dtype == Dtype::bf16 ? std::vector<__nv_bfloat16>{} : narrow(name, view);
+  std::vector<__nv_bfloat16> dst(std::size_t(rows) * width);
+  const auto* src = view.dtype == Dtype::bf16 ? reinterpret_cast<const __nv_bfloat16*>(view.data)
+                                              : narrowed.data();
 
   for (std::int64_t h = 0; h < rows / head_dim; ++h) {
     const std::size_t base = std::size_t(h) * std::size_t(head_dim) * width;

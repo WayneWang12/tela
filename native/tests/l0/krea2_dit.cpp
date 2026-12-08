@@ -175,7 +175,7 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
       std::size_t(layout.grid.tokens()) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
 
   nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
-  krea2::forward(c, cfg, w, layout, time_dev, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
+  krea2::forward(c, cfg, w, layout, time_dev, nullptr, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
                  {out_dev, layout.grid.tokens(), cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 

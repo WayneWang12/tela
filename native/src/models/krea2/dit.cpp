@@ -6,6 +6,7 @@
 #include "models/krea2/kernels/blocks.h"
 #include "nn/mlp.h"
 
+#include <array>
 #include <cstdint>
 
 #include <cmath>
@@ -50,39 +51,59 @@ nn::Tensor<__nv_bfloat16> biased(nn::Ctx& c, const Biased& lin, nn::Tensor<const
 // the wrong block's gate. Six floats per block per channel is a few megabytes at production width.
 struct Mod {
   nn::Tensor<__nv_bfloat16> temb{};  // [1, hidden]
-  nn::Tensor<float> blocks{};        // [blocks * 6, hidden]
+  nn::Tensor<float> blocks{};        // [blocks * spans * 6, hidden]
   nn::Tensor<float> final_parts{};   // [2, hidden]
+  // Reference tokens are clean, so they modulate from a timestep of zero while the rest of the
+  // sequence modulates from the step's own. That is a second set of the same six parts, and the
+  // norm kernel already picks between sets by row range -- `stride` apart, so one pointer per part
+  // addresses both.
+  int spans = 1;
 
-  const float* of(int index, int hidden) const {
-    return blocks.data + std::size_t(index) * std::size_t(k_mod_parts) * std::size_t(hidden);
+  const float* of(int index, int mod_rows) const {
+    return blocks.data + std::size_t(index) * std::size_t(spans) * std::size_t(mod_rows);
   }
 };
 
-Mod make_mod(nn::Ctx& c, const Config& cfg, const Weights& w, const __nv_bfloat16* time_emb) {
+// `temb` drives the final layer, which sees the step's own timestep for every token: the reference
+// rows are dropped at the output slice, so what they would have modulated to never matters there.
+Mod make_mod(nn::Ctx& c, const Config& cfg, const Weights& w, const __nv_bfloat16* time_emb,
+             const __nv_bfloat16* zero_emb, int spans) {
   Mod mod{};
-  auto first = biased(c, w.time_1, {time_emb, 1, cfg.timestep_dim});
-  if (!c.is_measuring()) norm::gelu_tanh(first.data, first.numel(), c.stream);
-  mod.temb = biased(c, w.time_2, first);
+  mod.spans = spans;
 
-  // The projection takes GELU(temb) while the final layer takes `temb` itself, so the activation
-  // lands on a copy rather than in place.
-  auto activated = c.alloc<__nv_bfloat16>(1, cfg.hidden);
-  if (!c.is_measuring()) {
-    CUDA_CHECK(cudaMemcpyAsync(activated.data, mod.temb.data, activated.bytes(), cudaMemcpyDeviceToDevice,
-                               c.stream));
-    norm::gelu_tanh(activated.data, activated.numel(), c.stream);
-  }
-  auto projected = biased(c, w.time_mod, activated);
+  // One timestep in, its block modulation out, written `spans` rows apart so the two sets interleave
+  // per block rather than living in two tables.
+  const auto widen_all = [&](const __nv_bfloat16* emb, int span) {
+    auto first = biased(c, w.time_1, {emb, 1, cfg.timestep_dim});
+    if (!c.is_measuring()) norm::gelu_tanh(first.data, first.numel(), c.stream);
+    auto temb = biased(c, w.time_2, first);
 
-  mod.blocks = c.alloc<float>(cfg.blocks * k_mod_parts, cfg.hidden);
+    // The projection takes GELU(temb) while the final layer takes `temb` itself, so the activation
+    // lands on a copy rather than in place.
+    auto activated = c.alloc<__nv_bfloat16>(1, cfg.hidden);
+    if (!c.is_measuring()) {
+      CUDA_CHECK(cudaMemcpyAsync(activated.data, temb.data, activated.bytes(), cudaMemcpyDeviceToDevice,
+                                 c.stream));
+      norm::gelu_tanh(activated.data, activated.numel(), c.stream);
+    }
+    auto projected = biased(c, w.time_mod, activated);
+    if (!c.is_measuring()) {
+      for (int index = 0; index < cfg.blocks; ++index)
+        modulation::widen_block(
+            projected.data, w.blocks[std::size_t(index)].mod, cfg.hidden,
+            mod.blocks.data + std::size_t(index) * std::size_t(mod.spans) * std::size_t(cfg.mod_rows()) +
+                std::size_t(span) * std::size_t(cfg.mod_rows()),
+            c.stream);
+    }
+    return temb;
+  };
+
+  mod.blocks = c.alloc<float>(cfg.blocks * mod.spans * k_mod_parts, cfg.hidden);
   mod.final_parts = c.alloc<float>(k_final_mod_parts, cfg.hidden);
-  if (!c.is_measuring()) {
-    for (int index = 0; index < cfg.blocks; ++index)
-      modulation::widen_block(projected.data, w.blocks[std::size_t(index)].mod, cfg.hidden,
-                              mod.blocks.data + std::size_t(index) * std::size_t(cfg.mod_rows()),
-                              c.stream);
+  mod.temb = widen_all(time_emb, 0);
+  if (mod.spans > 1) (void)widen_all(zero_emb, 1);
+  if (!c.is_measuring())
     modulation::widen_final(mod.temb.data, w.last_mod, cfg.hidden, mod.final_parts.data, c.stream);
-  }
   return mod;
 }
 
@@ -167,6 +188,21 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
                 nn::Tensor<__nv_bfloat16> h, const float2* rope, nn::Tensor<__nv_bfloat16> out) {
   const int hidden = cfg.hidden, rows = h.rows;
 
+  // With a reference span the sequence modulates in two halves: everything up to the split from the
+  // step's own timestep, the references from zero. One range table drives the shift, the scale and
+  // the residual gate alike, and with no references there is nothing to pick between.
+  const std::array<norm::Range, 2> spans{norm::Range{0, layout.split(), 0},
+                                         norm::Range{layout.split(), rows, 1}};
+  const norm::Range* ranges = mod.spans > 1 ? spans.data() : nullptr;
+  const int span_count = mod.spans > 1 ? int(spans.size()) : 0;
+  const int span_stride = cfg.mod_rows();
+  auto* ranges_dev = ranges != nullptr
+                         ? static_cast<norm::Range*>(c.alloc<norm::Range>(span_count, 1).data)
+                         : nullptr;
+  if (ranges_dev != nullptr && !c.is_measuring())
+    CUDA_CHECK(cudaMemcpyAsync(ranges_dev, ranges, sizeof(norm::Range) * std::size_t(span_count),
+                               cudaMemcpyHostToDevice, c.stream));
+
   // The first block has no residual to fold in; every later norm folds in the previous block's.
   // `carried` outlives each block's scope so the feed-forward can write straight into it.
   auto carried = c.alloc<__nv_bfloat16>(rows, hidden);
@@ -175,14 +211,14 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
 
   for (int index = 0; index < cfg.blocks; ++index) {
     const Block& b = w.blocks[std::size_t(index)];
-    const float* parts = mod.of(index, hidden);
+    const float* parts = mod.of(index, span_stride);
     nn::Ctx::Scope block_scope(&c, c.scratch.offset);
 
     auto normed = c.alloc<__nv_bfloat16>(rows, hidden);
     if (!c.is_measuring())
       norm::ada_norm_slice(h.data, res_y, res_gate, b.prenorm, cfg.eps, part(parts, pre_shift, hidden),
-                           part(parts, pre_scale, hidden), 0, nullptr, 0, 0, rows, hidden, false,
-                           normed.data, c.stream);
+                           part(parts, pre_scale, hidden), span_stride, ranges_dev, span_count, 0, rows,
+                           hidden, false, normed.data, c.stream);
 
     auto projected = attend(c, b.attn, cfg.heads, cfg.kv_heads, cfg.head_dim, hidden, cfg.eps, normed,
                             rope, nullptr, 0);
@@ -190,8 +226,8 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
     auto mlp_in = c.alloc<__nv_bfloat16>(rows, hidden);
     if (!c.is_measuring())
       norm::ada_norm_slice(h.data, projected.data, part(parts, pre_gate, hidden), b.postnorm, cfg.eps,
-                           part(parts, post_shift, hidden), part(parts, post_scale, hidden), 0, nullptr,
-                           0, 0, rows, hidden, false, mlp_in.data, c.stream);
+                           part(parts, post_shift, hidden), part(parts, post_scale, hidden), span_stride,
+                           ranges_dev, span_count, 0, rows, hidden, false, mlp_in.data, c.stream);
 
     const nn::Mlp mlp{b.mlp.gate_up, b.mlp.down, nn::Activation::swiglu};
     mlp.forward(c, mlp_in, carried);
@@ -273,11 +309,11 @@ void pack(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
     throw std::runtime_error("krea2::pack: the text is " + std::to_string(text.rows) + "x" +
                              std::to_string(text.cols) + ", wanted " + std::to_string(layout.text_rows) +
                              "x" + std::to_string(cfg.hidden));
-  if (latents.rows != layout.grid.tokens() || latents.cols != cfg.patch_elems())
+  const int image_rows = layout.grid.tokens() + layout.ref_rows();
+  if (latents.rows != image_rows || latents.cols != cfg.patch_elems())
     throw std::runtime_error("krea2::pack: the latents are " + std::to_string(latents.rows) + "x" +
-                             std::to_string(latents.cols) + ", wanted " +
-                             std::to_string(layout.grid.tokens()) + "x" +
-                             std::to_string(cfg.patch_elems()));
+                             std::to_string(latents.cols) + ", wanted " + std::to_string(image_rows) +
+                             "x" + std::to_string(cfg.patch_elems()));
   if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
     throw std::runtime_error("krea2::pack: the joint is " + std::to_string(joint.rows) + "x" +
                              std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
@@ -293,8 +329,8 @@ void pack(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
 }
 
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
-             const __nv_bfloat16* time_emb, nn::Tensor<const __nv_bfloat16> joint, const float2* rope,
-             nn::Tensor<__nv_bfloat16> out) {
+             const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
+             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, nn::Tensor<__nv_bfloat16> out) {
   if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
     throw std::runtime_error("krea2::forward: joint is " + std::to_string(joint.rows) + "x" +
                              std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
@@ -303,7 +339,13 @@ void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layo
     throw std::runtime_error("krea2::forward: the weights hold " + std::to_string(w.blocks.size()) +
                              " blocks but the config says " + std::to_string(cfg.blocks));
 
-  const Mod mod = make_mod(c, cfg, w, time_emb);
+  // The layout decides how many modulation spans there are; the embeddings are the data that fills
+  // them. Measuring a forward passes neither, so only a real run is checked for the pair.
+  const int spans = layout.ref_rows() > 0 ? 2 : 1;
+  if (!c.is_measuring() && (spans > 1) != (zero_emb != nullptr))
+    throw std::runtime_error("krea2::forward: a reference span needs the zero timestep embedding, and "
+                             "a sequence without one has nothing to condition at zero");
+  const Mod mod = make_mod(c, cfg, w, time_emb, zero_emb, spans);
 
   // The residual chain writes through `h`, so it starts as a copy the caller still owns.
   auto h = c.alloc<__nv_bfloat16>(joint.rows, cfg.hidden);
@@ -316,7 +358,8 @@ void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layo
 std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
   nn::Ctx c = nn::Ctx::measure();
   pack(c, cfg, w, layout, {nullptr, layout.text_rows, cfg.hidden},
-       {nullptr, layout.grid.tokens(), cfg.patch_elems()}, {nullptr, layout.rows(), cfg.hidden});
+       {nullptr, layout.grid.tokens() + layout.ref_rows(), cfg.patch_elems()},
+       {nullptr, layout.rows(), cfg.hidden});
   return c.total_bytes();
 }
 
@@ -329,7 +372,7 @@ std::size_t text_scratch_bytes(const Config& cfg, const Weights& w, int text_row
 std::size_t scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
   nn::Ctx c = nn::Ctx::measure();
   auto out = c.alloc<__nv_bfloat16>(layout.grid.tokens(), cfg.patch_elems());
-  forward(c, cfg, w, layout, nullptr, {nullptr, layout.rows(), cfg.hidden}, nullptr, out);
+  forward(c, cfg, w, layout, nullptr, nullptr, {nullptr, layout.rows(), cfg.hidden}, nullptr, out);
   return c.total_bytes();
 }
 

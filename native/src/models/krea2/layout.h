@@ -29,15 +29,30 @@ struct Grid {
 struct Layout {
   int text_rows = 0;
   Grid grid{};
+  // Reference pictures ride at the end of the image span, each with its own token grid. They are
+  // clean rather than noisy, so the sampler never reads their lanes back; what they contribute is
+  // attention keys. The frame axis of the rotation is what keeps them apart from the target: the
+  // target sits at 0 and reference `i` at `i + 1`, which is how the trained adapter tells them
+  // apart when their height and width grids overlap.
+  std::vector<Grid> refs;
 
-  constexpr int rows() const noexcept { return text_rows + grid.tokens(); }
+  constexpr int ref_rows() const noexcept {
+    int n = 0;
+    for (const Grid& g : refs) n += g.tokens();
+    return n;
+  }
+  // Where the reference span starts, counted from the front of the joint sequence. Everything
+  // before it carries the step's own timestep; everything from here on is conditioned at zero.
+  constexpr int split() const noexcept { return text_rows + grid.tokens(); }
+  constexpr int rows() const noexcept { return split() + ref_rows(); }
 
-  static Layout plan(int text_rows, Grid grid);
+  static Layout plan(int text_rows, Grid grid, std::vector<Grid> refs = {});
 };
 
 // Interleaved (cos, sin) per rope channel pair per joint row: `head_dim / 2` pairs, the three axes
 // tiling one head in order. Text rows sit at the origin on all three axes, so their rotation is the
-// identity; image rows carry `(0, h, w)` off the token grid.
+// identity; a target image row carries `(0, h, w)` off its token grid and a row of reference `i`
+// carries `(i + 1, h, w)` off its own.
 std::vector<float2> rope_table(const Config& cfg, const Layout& layout);
 
 }

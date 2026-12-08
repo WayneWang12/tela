@@ -351,6 +351,15 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const auto* time_all =
       static_cast<const __nv_bfloat16*>(upload(time_host.data(), time_host.size() * sizeof(__nv_bfloat16)));
 
+  // Reference tokens are clean, so they modulate from a timestep of zero for every step. One copy
+  // up serves the whole render; without references nothing reads it.
+  const __nv_bfloat16* zero_dev = nullptr;
+  if (plan.ref_rows() > 0) {
+    const std::vector<__nv_bfloat16> at_zero = time_embedding(cfg, 0.f);
+    zero_dev = static_cast<const __nv_bfloat16*>(
+        upload(at_zero.data(), at_zero.size() * sizeof(__nv_bfloat16)));
+  }
+
   engine::RenderResult result{};
   result.step_ms.reserve(std::size_t(steps));
   const double sample_start = now_ms();
@@ -379,7 +388,7 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     pack(pc, cfg, dev->weights, plan, {text_kept, text.rows, cfg.hidden},
          {latents, image_rows, cfg.patch_elems()}, {joint_dev, plan.rows(), cfg.hidden});
     nn::Ctx c = nn::Ctx::over(step_mem, step_bytes, stream);
-    forward(c, cfg, dev->weights, plan, time_dev, {joint_dev, plan.rows(), cfg.hidden}, rope_dev,
+    forward(c, cfg, dev->weights, plan, time_dev, zero_dev, {joint_dev, plan.rows(), cfg.hidden}, rope_dev,
             {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
 

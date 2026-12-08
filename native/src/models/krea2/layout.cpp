@@ -15,12 +15,17 @@ namespace {
 
 }
 
-Layout Layout::plan(int text_rows, Grid grid) {
+Layout Layout::plan(int text_rows, Grid grid, std::vector<Grid> refs) {
   if (text_rows <= 0) refuse("the prompt encodes to no text rows");
   if (grid.height <= 0 || grid.width <= 0)
     refuse("the token grid must be positive, got " + std::to_string(grid.height) + " x " +
            std::to_string(grid.width));
-  return {text_rows, grid};
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    if (refs[i].height <= 0 || refs[i].width <= 0)
+      refuse("reference " + std::to_string(i + 1) + "'s token grid must be positive, got " +
+             std::to_string(refs[i].height) + " x " + std::to_string(refs[i].width));
+  }
+  return {text_rows, grid, std::move(refs)};
 }
 
 std::vector<float2> rope_table(const Config& cfg, const Layout& layout) {
@@ -41,18 +46,33 @@ std::vector<float2> rope_table(const Config& cfg, const Layout& layout) {
   const int rows = layout.rows();
   std::vector<float2> out(std::size_t(rows) * std::size_t(pairs));
 
+  // Which grid each row belongs to, and at what frame index, resolved once rather than per axis.
+  // Reference `i` sits at frame `i + 1` with its own height and width grid counted from zero.
+  struct Where {
+    int frame = 0;
+    int row = 0;
+    int col = 0;
+  };
+  std::vector<Where> where(std::size_t(rows), Where{});
+  for (int r = layout.text_rows; r < layout.split(); ++r) {
+    const int image = r - layout.text_rows;
+    where[std::size_t(r)] = {0, image / layout.grid.width, image % layout.grid.width};
+  }
+  int at = layout.split();
+  for (std::size_t i = 0; i < layout.refs.size(); ++i) {
+    const Grid& g = layout.refs[i];
+    for (int k = 0; k < g.tokens(); ++k)
+      where[std::size_t(at + k)] = {int(i) + 1, k / g.width, k % g.width};
+    at += g.tokens();
+  }
+
   int base = 0;
   for (int axis = 0; axis < 3; ++axis) {
     const std::vector<double> inv = rope::axis_inv_freqs(cfg.rope_axes[std::size_t(axis)], cfg.rope_theta);
     for (int r = 0; r < rows; ++r) {
-      // Text rows sit at the origin; the frame axis is flat because this family is single-frame, so
-      // only an image row's height and width ever leave zero.
-      const int image = r - layout.text_rows;
-      int position = 0;
-      if (image >= 0) {
-        if (axis == 1) position = image / layout.grid.width;
-        if (axis == 2) position = image % layout.grid.width;
-      }
+      // Text rows sit at the origin on all three axes, so they keep the zero this starts from.
+      const Where& w = where[std::size_t(r)];
+      const int position = axis == 0 ? w.frame : (axis == 1 ? w.row : w.col);
 
       float2* dst = out.data() + std::size_t(r) * std::size_t(pairs) + base;
       for (std::size_t j = 0; j < inv.size(); ++j) {

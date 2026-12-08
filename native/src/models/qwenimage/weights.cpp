@@ -1,5 +1,7 @@
 #include "models/qwenimage/weights.h"
 
+#include "core/arena.h"
+#include "models/common/lora_fold.h"
 #include "models/common/stage.h"
 
 #include <stdexcept>
@@ -22,12 +24,63 @@ Block load_block(stage::Staging& s, const Config& cfg, int index) {
   b.to_v = s.linear(block_key(index, "attn.to_v.weight"), square, hidden);
   b.to_out = s.linear(block_key(index, "attn.to_out.0.weight"), square, hidden);
   b.gate_up = s.linear(block_key(index, "img_mlp.gate_up.weight"), 2 * std::int64_t(cfg.ffn), hidden);
+  const stage::Stacked mlp_in = stage::Staging::halves(b.gate_up);
+  b.gate = mlp_in.first;
+  b.up = mlp_in.second;
   b.mlp_out = s.linear(block_key(index, "img_mlp.out.weight"), hidden, cfg.ffn);
   b.q_norm = s.rope_paired(block_key(index, "attn.norm_q.weight"), cfg.head_dim, 1, cfg.head_dim);
   b.k_norm = s.rope_paired(block_key(index, "attn.norm_k.weight"), cfg.head_dim, 1, cfg.head_dim);
   return b;
 }
 
+using LinearRef = fold::Ref;
+
+// The single account of which linears an adapter can reach, keyed by the checkpoint's own name
+// without the `.weight` -- which is what the shipped adapters are named after, whether they spell
+// it straight, behind `diffusion_model.`, or in Kohya's underscored form. `w` may be null, which
+// yields the descriptions without touching any weights; that is how `linears()` answers before a
+// load. The LoRA fold and the post-load audit walk this one list.
+template <class Fn>
+void each_linear(const Config& cfg, const Weights* w, Fn&& fn) {
+  const int hidden = cfg.hidden;
+  auto one = [&](std::string key, int rows, int cols, int rope_head_dim, const nn::Linear* at) {
+    fn(LinearRef{std::move(key), rows, cols, rope_head_dim, at});
+  };
+
+  one("img_in", hidden, cfg.patch_elems(), 0, w ? &w->img_in : nullptr);
+  one("proj_out", cfg.patch_elems(), hidden, 0, w ? &w->proj_out : nullptr);
+  one("modulation.1", cfg.mod_rows(), hidden, 0, w ? &w->modulation : nullptr);
+  one("txt_in.in_layer", hidden, cfg.context_dim, 0, w ? &w->txt_in : nullptr);
+  one("txt_in.out_layer", hidden, hidden, 0, w ? &w->txt_out : nullptr);
+  one("norm_out.linear", hidden, hidden, 0, w ? &w->norm_out : nullptr);
+  one("time_text_embed.timestep_embedder.linear_1", hidden, k_timestep_dim, 0, w ? &w->time_1 : nullptr);
+  one("time_text_embed.timestep_embedder.linear_2", hidden, hidden, 0, w ? &w->time_2 : nullptr);
+
+  // q and k rotate, so the load split their rows into the halves the flash kernel pairs; an
+  // adapter's rows have to make the same move. Nothing else in a block was reordered.
+  for (int i = 0; i < cfg.blocks; ++i) {
+    const Block* b = w ? &w->blocks[std::size_t(i)] : nullptr;
+    const std::string prefix = block_key(i, "");
+    one(prefix + "attn.to_q", cfg.q_dim(), hidden, cfg.head_dim, b ? &b->to_q : nullptr);
+    one(prefix + "attn.to_k", cfg.q_dim(), hidden, cfg.head_dim, b ? &b->to_k : nullptr);
+    one(prefix + "attn.to_v", cfg.q_dim(), hidden, 0, b ? &b->to_v : nullptr);
+    one(prefix + "attn.to_out.0", cfg.q_dim(), hidden, 0, b ? &b->to_out : nullptr);
+    // Named as the adapters name them: `gate_layer` is the half the activation runs on, `proj` the
+    // half it multiplies, which is the order the fused plane holds them in.
+    one(prefix + "img_mlp.gate_layer", cfg.ffn, hidden, 0, b ? &b->gate : nullptr);
+    one(prefix + "img_mlp.proj", cfg.ffn, hidden, 0, b ? &b->up : nullptr);
+    one(prefix + "img_mlp.out", hidden, cfg.ffn, 0, b ? &b->mlp_out : nullptr);
+  }
+}
+
+}
+
+std::vector<lora::Linear> linears(const Config& cfg) {
+  std::vector<lora::Linear> out;
+  each_linear(cfg, nullptr, [&](const LinearRef& ref) {
+    out.push_back(lora::Linear{ref.key, ref.rows, ref.cols, ref.rope_head_dim});
+  });
+  return out;
 }
 
 std::size_t vram_bytes(const Config& cfg) {
@@ -43,8 +96,8 @@ std::size_t vram_bytes(const Config& cfg) {
   return total + std::size_t(cfg.blocks) * per_block;
 }
 
-Weights load(const Safetensors& st, const Config& cfg, Heap& heap, PinnedUploader& uploader,
-             cudaStream_t stream) {
+Weights load(const Safetensors& st, const Config& cfg, const lora::Stack& stack, Heap& heap,
+             PinnedUploader& uploader, cudaStream_t stream) {
   if (cfg.blocks <= 0) throw std::runtime_error("qwenimage::load: configure the model first");
 
   const std::int64_t hidden = cfg.hidden;
@@ -65,7 +118,15 @@ Weights load(const Safetensors& st, const Config& cfg, Heap& heap, PinnedUploade
   w.blocks.reserve(std::size_t(cfg.blocks));
   for (int i = 0; i < cfg.blocks; ++i) w.blocks.push_back(load_block(s, cfg, i));
 
+  each_linear(cfg, &w, [](const LinearRef& ref) { fold::check("qwenimage", ref); });
   uploader.upload_batch(s.batch, stream);
+
+  // Folding runs after the upload, on the weights where they already sit, so the only extra memory
+  // is one float copy of the widest patched linear plus its factors.
+  if (!stack.by_target.empty()) {
+    Arena values, factors;
+    each_linear(cfg, &w, [&](const LinearRef& ref) { fold::patch(stack, ref, values, factors, stream); });
+  }
   return w;
 }
 

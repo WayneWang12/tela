@@ -113,7 +113,8 @@ struct Pipe final : engine::Pipeline {
     {
       const Safetensors st(dit_path);
       dev->cfg = Config::load(st);
-      dev->weights = qwenimage::load(st, dev->cfg, dev->heap, uploader, stream);
+      const lora::Stack stack = lora::open(opts.loras, linears(dev->cfg));
+      dev->weights = qwenimage::load(st, dev->cfg, stack, dev->heap, uploader, stream);
     }
     {
       const Safetensors st(vae_path);
@@ -547,7 +548,6 @@ void validate(const engine::Options& base) {
   // Reading the family's own options here as well as at configure time is what lets the engine
   // tell, from the flags alone, whether a request was meant for this family.
   const Options opts = resolve(base);
-  if (!base.loras.empty()) fail("--lora is not supported yet");
   // An explicit ladder is the schedule, so there is nothing left to stretch and one step is fine.
   if (opts.knots.empty() && base.steps == 1)
     fail("--steps 1 has no schedule to stretch; use two or more, or name the ladder with --knots");

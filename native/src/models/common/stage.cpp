@@ -81,6 +81,20 @@ Stacked Staging::stacked(const std::string& first, const std::string& second, st
   return {view(base, 2 * rows), view(base, rows), view(base + half, rows)};
 }
 
+Stacked Staging::halves(const nn::Linear& both) {
+  const int rows = both.w.rows / 2, cols = both.w.cols;
+  if (both.w.rows % 2 != 0 || rows <= 0)
+    throw std::runtime_error("stage::halves: a fused plane has an even number of rows, got " +
+                            std::to_string(both.w.rows));
+  auto view = [&](std::size_t offset) {
+    nn::Linear out = both;
+    out.w.codes = static_cast<std::byte*>(both.w.codes) + offset;
+    out.w.rows = rows;
+    return out;
+  };
+  return {both, view(0), view(std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16))};
+}
+
 const __nv_bfloat16* Staging::vector(const std::string& name, std::int64_t elems) {
   return static_cast<const __nv_bfloat16*>(carve(name, {elems}));
 }

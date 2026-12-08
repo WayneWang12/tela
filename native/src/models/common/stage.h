@@ -63,6 +63,12 @@ struct Staging {
   const __nv_bfloat16* zero_centered_paired(const std::string& name, std::int64_t head_dim);
   Stacked stacked(const std::string& first, const std::string& second, std::int64_t rows, std::int64_t cols);
 
+  // The same two views over a plane the checkpoint already fused. Nothing is read or allocated --
+  // `both` is where it was loaded -- so this is only the naming an adapter needs: a SwiGLU whose
+  // halves arrive as one tensor is still trained as two linears, and a delta has to land on the
+  // half it was named after.
+  static Stacked halves(const nn::Linear& both);
+
  private:
   std::vector<__nv_bfloat16> fold_zero_centered(const std::string& name, std::int64_t elems);
   std::vector<__nv_bfloat16> narrow(const std::string& name, const TensorView& view);

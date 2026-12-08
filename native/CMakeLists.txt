@@ -166,6 +166,7 @@ h3_apply_warnings(h3_nn)
 
 add_library(h3_common STATIC
   src/models/common/graph.cpp
+  src/models/common/lora_fold.cpp
   src/models/common/noise.cpp
   src/models/common/cast.cu
   src/models/common/horizon_basis.cu
@@ -550,6 +551,7 @@ if(H3_TESTS)
   h3_add_test(cpu krea2_prompt tests/cpu/krea2_prompt.cpp h3_krea2 h3_qwen3vl h3_core)
   h3_add_test(cpu krea2_schedule tests/cpu/krea2_schedule.cpp h3_krea2 h3_core)
   h3_add_test(cpu krea2_lora tests/cpu/krea2_lora.cpp h3_krea2 h3_lora h3_core)
+  h3_add_test(cpu qwenimage_lora tests/cpu/qwenimage_lora.cpp h3_qwenimage h3_common)
   h3_add_test(cpu qwenimage_config tests/cpu/qwenimage_config.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_layout tests/cpu/qwenimage_layout.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_prompt tests/cpu/qwenimage_prompt.cpp h3_qwenimage)

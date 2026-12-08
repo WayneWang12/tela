@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "kernels/linear/linear.h"
+#include "models/common/lora_fold.h"
 #include "models/common/stage.h"
 
 #include <stdexcept>
@@ -22,13 +23,7 @@ std::string text_key(const char* which, int index, std::string_view leaf) {
 
 // One linear of this family as an adapter sees it: where it lives in the checkpoint, how big it is,
 // and whether its rows were reordered for the rotating attention kernel.
-struct LinearRef {
-  std::string key;
-  int rows = 0;
-  int cols = 0;
-  int rope_head_dim = 0;
-  const nn::Linear* at = nullptr;
-};
+using LinearRef = fold::Ref;
 
 // The single account of which linears an adapter can reach. `w` may be null, which yields the
 // descriptions without touching any weights -- that is how `linears()` answers before a load. The
@@ -126,42 +121,6 @@ TextBlock load_text_block(stage::Staging& s, const Config& cfg, const char* whic
   return block;
 }
 
-// Patches one resident bf16 weight in place: widen to float, add every adapter's delta, narrow
-// back. The weight is already on the device, so nothing is re-read from the checkpoint.
-void fold_into(const lora::Stack& stack, const LinearRef& ref, Arena& values, Arena& factors,
-               cudaStream_t stream) {
-  const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::fold, ref.key);
-  if (bytes == 0) return;
-
-  values.resize(std::size_t(ref.rows) * std::size_t(ref.cols) * sizeof(float));
-  factors.resize(bytes);
-  auto* widened = reinterpret_cast<float*>(values.at(0));
-
-  linear::Weight w{};
-  w.codes = ref.at->w.codes;
-  w.rows = ref.rows;
-  w.cols = ref.cols;
-  linear::dequantize_weight(linear::Format::bf16, w, widened, stream);
-  lora::fold(widened, ref.rows, ref.cols,
-             lora::read_factors(stack, lora::Apply::fold, ref.key, factors.at(0), stream), stream);
-  // Dithered off the name, so a fold's rounding error does not line up across the stack.
-  linear::quantize_weight(linear::Format::bf16, widened, lora::seed_of(ref.key), w, stream);
-}
-
-// A weight that is loaded but not listed is unreachable by any adapter, and a weight that is listed
-// but not loaded would fold into a null pointer. Walking the one list against the loaded struct
-// rules out both, at load time rather than mid-render.
-void audit(const Config& cfg, const Weights& w) {
-  each_linear(cfg, &w, [&](const LinearRef& ref) {
-    if (ref.at == nullptr || ref.at->w.codes == nullptr)
-      throw std::runtime_error("krea2::load: " + ref.key + " is listed but was never loaded");
-    if (ref.at->w.rows != ref.rows || ref.at->w.cols != ref.cols)
-      throw std::runtime_error("krea2::load: " + ref.key + " loaded as " +
-                               std::to_string(ref.at->w.rows) + " x " + std::to_string(ref.at->w.cols) +
-                               ", listed as " + std::to_string(ref.rows) + " x " + std::to_string(ref.cols));
-  });
-}
-
 }
 
 std::vector<lora::Linear> linears(const Config& cfg) {
@@ -239,14 +198,14 @@ Weights load(const Safetensors& st, const Config& cfg, const lora::Stack& stack,
   for (int i = 0; i < cfg.refiner_blocks; ++i)
     w.refiner.push_back(load_text_block(s, cfg, "refiner_blocks", i));
 
-  audit(cfg, w);
+  each_linear(cfg, &w, [](const LinearRef& ref) { fold::check("krea2", ref); });
   uploader.upload_batch(s.batch, stream);
 
   // Folding runs after the upload, on the weights where they already sit, so the only extra memory
   // is one float copy of the widest patched linear plus its factors.
   if (!stack.by_target.empty()) {
     Arena values, factors;
-    each_linear(cfg, &w, [&](const LinearRef& ref) { fold_into(stack, ref, values, factors, stream); });
+    each_linear(cfg, &w, [&](const LinearRef& ref) { fold::patch(stack, ref, values, factors, stream); });
   }
   return w;
 }

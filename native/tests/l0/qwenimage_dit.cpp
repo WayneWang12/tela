@@ -94,7 +94,8 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
 
   Heap heap;
   PinnedUploader uploader("qwenimage_dit_test");
-  const qwenimage::Weights w = qwenimage::load(st, cfg, heap, uploader, stream);
+  // No adapters here: this fixture pins the forward, and a fold would move what it compares.
+  const qwenimage::Weights w = qwenimage::load(st, cfg, lora::Stack{}, heap, uploader, stream);
   uploader.drain();
 
   const std::vector<qwenimage::Extent> images = {{1, k_side, k_side}, {1, k_side, k_side}};

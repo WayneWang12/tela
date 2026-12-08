@@ -7,8 +7,10 @@
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
+#include "engine/inpaint.h"
 #include "engine/options.h"
 #include "models/common/cast.h"
+#include "models/common/fit.h"
 #include "models/common/noise.h"
 #include "models/common/sampler.h"
 #include "models/common/tokenizer.h"
@@ -210,12 +212,29 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
 
   const double megapixels = opts.megapixels > 0.0 ? opts.megapixels : k_default_megapixels;
   const int side = snap_down(int(std::lround(std::sqrt(megapixels * 1e6))));
-  const int steps = opts.steps > 0 ? opts.steps : k_default_steps;
-  H3_CHECK(opts.knots.empty() || int(opts.knots.size()) == steps + 1,
+  const int asked = opts.steps > 0 ? opts.steps : k_default_steps;
+  H3_CHECK(opts.knots.empty() || int(opts.knots.size()) == asked + 1,
            "krea2: --knots gives " + std::to_string(opts.knots.size()) + " sigmas for " +
-               std::to_string(steps) + " steps");
-  const int out_w = in.width > 0 ? snap_down(in.width) : side;
-  const int out_h = in.height > 0 ? snap_down(in.height) : side;
+               std::to_string(asked) + " steps");
+
+  engine::inpaint::CanvasMedia canvas{};
+  if (!opts.canvas.empty()) {
+    canvas = engine::inpaint::load_canvas(opts.canvas, /*max_frames=*/1);
+    H3_CHECK(canvas.count >= 1 && canvas.width > 0 && canvas.height > 0,
+             "krea2: --canvas " + opts.canvas.string() + " holds no frame");
+  }
+  int out_w = in.width > 0 ? snap_down(in.width) : side;
+  int out_h = in.height > 0 ? snap_down(in.height) : side;
+  // An edit keeps the size of what it is editing, so a canvas comes back at its own resolution
+  // rather than at this family's default megapixel count. `--megapixels` still overrides that, at
+  // the canvas's aspect, which is how a large canvas is brought down to something that fits.
+  if (canvas.count > 0 && in.width <= 0 && in.height <= 0) {
+    const double scale = opts.has_explicit_megapixels
+                             ? std::sqrt(megapixels * 1e6 / (double(canvas.width) * double(canvas.height)))
+                             : 1.0;
+    out_w = snap_down(int(std::lround(double(canvas.width) * scale)));
+    out_h = snap_down(int(std::lround(double(canvas.height) * scale)));
+  }
 
   const double encode_start = now_ms();
   if (fn != nullptr) {
@@ -294,9 +313,32 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const std::size_t step_bytes = scratch_bytes(cfg, dev->weights, plan);
   void* step_mem = work.alloc(step_bytes, 256);
 
-  // A named ladder is the schedule; `--distilled` only picks which formula stands in for one.
+  // A named ladder is the schedule; `--distilled` only picks which formula stands in for one. An
+  // edit walks only the bottom of it, so the ladder decides the step count rather than the reverse.
   const std::vector<float> sigmas =
-      opts.knots.empty() ? plan_sigmas(steps, image_rows, opts.distilled) : opts.knots;
+      plan_edit_sigmas(opts.knots, asked, image_rows, opts.distilled, opts.denoise);
+  const int steps = int(sigmas.size()) - 1;
+
+  // An edit starts from the canvas at the ladder's first noise level, not from noise. The canvas
+  // is covered to the render's shape, encoded, and mixed with the seeded noise in the proportion
+  // that level names -- so the same seed over the same canvas is the same starting point.
+  if (canvas.count > 0) {
+    const std::vector<std::uint8_t> fitted =
+        h3::vae::fit_cover(canvas.frames.data(), canvas.width, canvas.height, out_w, out_h);
+    const std::size_t rgb_bytes = std::size_t(out_h) * std::size_t(out_w) * 3;
+    H3_CHECK(fitted.size() == rgb_bytes, "krea2: the covered canvas is the render's size");
+    auto* canvas_dev = static_cast<std::uint8_t*>(upload(fitted.data(), rgb_bytes));
+    auto* clean_planar = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
+    const std::size_t encode_scratch = vae::encode_scratch_bytes(vcfg, out_h, out_w);
+    void* encode_mem = work.alloc(encode_scratch, 256);
+    vae::encode(vcfg, dev->vae_weights, canvas_dev, out_h, out_w, encode_mem, encode_scratch,
+                clean_planar, stream);
+
+    auto* clean = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
+    patch::fold(clean_planar, vcfg.z_dim, cfg.patch_size, grid.height, grid.width, clean, stream);
+    latent::renoise(state, clean, image_floats, sigmas.front(), stream);
+  }
+
   // Every step's timestep embedding goes up in one copy, so the loop neither allocates nor waits on
   // a host buffer it is about to drop.
   std::vector<__nv_bfloat16> time_host;

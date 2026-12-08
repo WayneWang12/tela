@@ -42,8 +42,14 @@ __global__ void bias_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* 
     x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(bias[i % std::size_t(cols)]));
 }
 
+__device__ __forceinline__ void store_token(__nv_bfloat16* at, float v) { *at = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void store_token(float* at, float v) { *at = v; }
+
+// The sampler holds its state in float and the transformer reads bf16, so the same gather serves
+// both -- which is the only thing that differs between them.
+template <class T>
 __global__ void fold_kernel(const float* __restrict__ latent, int channels, int patch, int height,
-                            int width, __nv_bfloat16* __restrict__ tokens) {
+                            int width, T* __restrict__ tokens) {
   const int square = patch * patch;
   const int elems = channels * square;
   const std::size_t total = std::size_t(height) * std::size_t(width) * std::size_t(elems);
@@ -56,8 +62,8 @@ __global__ void fold_kernel(const float* __restrict__ latent, int channels, int 
   const int row = int(token / std::size_t(width)) * patch + pi;
   const int col = int(token % std::size_t(width)) * patch + pj;
   const std::size_t plane = std::size_t(height) * patch * std::size_t(width) * patch;
-  tokens[i] = __float2bfloat16_rn(
-      latent[std::size_t(channel) * plane + std::size_t(row) * std::size_t(width) * patch + col]);
+  store_token(tokens + i,
+              latent[std::size_t(channel) * plane + std::size_t(row) * std::size_t(width) * patch + col]);
 }
 
 __global__ void unfold_kernel(const float* __restrict__ tokens, int channels, int patch,
@@ -96,6 +102,13 @@ __global__ void project_layers_kernel(const __nv_bfloat16* __restrict__ tapped,
 __global__ void layer_segments_kernel(int bounds, int layers, std::int32_t* __restrict__ out) {
   const int i = int(blockIdx.x) * k_threads + int(threadIdx.x);
   if (i < bounds) out[i] = i * layers;
+}
+
+__global__ void renoise_kernel(float* __restrict__ state, const float* __restrict__ clean,
+                               std::size_t count, float sigma) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= count) return;
+  state[i] = fmaf(sigma, state[i] - clean[i], clean[i]);
 }
 
 }
@@ -159,15 +172,36 @@ void layer_segments(int tokens, int layers, std::int32_t* out, cudaStream_t stre
 
 }
 
+namespace latent {
+
+void renoise(float* state, const float* clean, std::size_t count, float sigma, cudaStream_t stream) {
+  if (count == 0) return;
+  renoise_kernel<<<blocks_for(count), k_threads, 0, stream>>>(state, clean, count, sigma);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}
+
 namespace patch {
 
-void fold(const float* latent, int channels, int patch, int height, int width, __nv_bfloat16* tokens,
-          cudaStream_t stream) {
+template <class T>
+void fold_into(const float* latent, int channels, int patch, int height, int width, T* tokens,
+               cudaStream_t stream) {
   const std::size_t total =
       std::size_t(height) * std::size_t(width) * std::size_t(channels) * std::size_t(patch * patch);
   if (total == 0) return;
-  fold_kernel<<<blocks_for(total), k_threads, 0, stream>>>(latent, channels, patch, height, width, tokens);
+  fold_kernel<T><<<blocks_for(total), k_threads, 0, stream>>>(latent, channels, patch, height, width, tokens);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void fold(const float* latent, int channels, int patch, int height, int width, __nv_bfloat16* tokens,
+          cudaStream_t stream) {
+  fold_into(latent, channels, patch, height, width, tokens, stream);
+}
+
+void fold(const float* latent, int channels, int patch, int height, int width, float* tokens,
+          cudaStream_t stream) {
+  fold_into(latent, channels, patch, height, width, tokens, stream);
 }
 
 void unfold(const float* tokens, int channels, int patch, int height, int width, float* latent,

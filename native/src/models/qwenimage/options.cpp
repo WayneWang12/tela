@@ -54,6 +54,12 @@ Options resolve(const engine::Options& base) {
   for (const std::string& pair : base.extra) apply_extra(out, pair);
   // An explicit ladder has already set the step count; otherwise fall back to the default.
   if (out.knots.empty() && base.steps <= 0) out.steps = k_default_steps;
+  // This family edits through `--ref`, not through a canvas it partly renoises. Taking the flags
+  // and ignoring them would read as a render that quietly did nothing.
+  if (!out.canvas.empty()) throw std::runtime_error("tela qwenimage: --canvas is not read by this family; edit with --ref");
+  if (!out.mask.empty()) throw std::runtime_error("tela qwenimage: --mask is not read by this family");
+  if (out.denoise < 1.f - 1e-6f)
+    throw std::runtime_error("tela qwenimage: --denoise needs a --canvas, which this family does not read");
   return out;
 }
 

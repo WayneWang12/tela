@@ -69,11 +69,62 @@ void test_distilled_ignores_resolution() {
   require(base_small[1] < small[1], "a smaller shift drops the schedule faster");
 }
 
+// An edit walks the bottom of the ladder. The two ways in differ on purpose: a ladder this family
+// plans is re-planned longer so the step count survives, while one handed over by `--knots` is the
+// checkpoint's own and can only be entered part-way.
+void test_edit_walks_the_bottom() {
+  const std::vector<float> full = krea2::plan_sigmas(8, 4096, false);
+  require(krea2::plan_edit_sigmas({}, 8, 4096, false, 1.f) == full,
+          "a full denoise is the whole planned ladder");
+  const std::vector<float> knots = {1.f, 0.8f, 0.5f, 0.2f, 0.f};
+  require(krea2::plan_edit_sigmas(knots, 4, 4096, false, 1.f) == knots,
+          "a full denoise is the whole given ladder");
+
+  // Truncating `steps / denoise` the way the reference sampler does means a high denoise at a low
+  // step count rounds back to the full ladder: eight steps at 0.9 plans `int(8.89)` = 8 of them.
+  // Matching that matters more than the knob looking smooth.
+  require(krea2::plan_edit_sigmas({}, 8, 4096, false, 0.9f) == full,
+          "a denoise that truncates back to the step count walks the whole ladder");
+
+  float previous = 2.f;
+  for (const float denoise : {0.9f, 0.7f, 0.5f, 0.3f, 0.1f}) {
+    const std::vector<float> got = krea2::plan_edit_sigmas({}, 8, 4096, false, denoise);
+    std::printf("  planned denoise %.2f -> %zu steps, from sigma %.4f\n", double(denoise), got.size() - 1,
+                double(got.front()));
+    require(got.size() == 9, "a planned ladder keeps the step count the render asked for");
+    require(got.back() == 0.f, "the ladder still finishes");
+    require(got.front() <= previous, "a shorter denoise starts no higher");
+    previous = got.front();
+    for (std::size_t i = 1; i < got.size(); ++i)
+      require(got[i] < got[i - 1], "the ladder still falls at every step");
+  }
+
+  // The given ladder is entered at its highest rung that is at or below the denoise asked for.
+  const std::vector<float> at_half = krea2::plan_edit_sigmas(knots, 4, 4096, false, 0.5f);
+  require((at_half == std::vector<float>{0.5f, 0.2f, 0.f}), "a given ladder is entered, not re-planned");
+  const std::vector<float> between = krea2::plan_edit_sigmas(knots, 4, 4096, false, 0.6f);
+  require((between == std::vector<float>{0.5f, 0.2f, 0.f}), "a denoise between rungs takes the lower one");
+
+  // Below the ladder's lowest rung there is no step left to take, which is worth saying rather than
+  // rendering nothing.
+  const std::string under = check::error_of([&] { (void)krea2::plan_edit_sigmas(knots, 4, 4096, false, 0.1f); });
+  require(under.find("0.2") != std::string::npos,
+          "a denoise under the given ladder is refused, and the message names the lowest rung, got \"" +
+              under + "\"");
+  require(!check::error_of([&] { (void)krea2::plan_edit_sigmas({}, 8, 4096, false, 0.f); }).empty(),
+          "a zero denoise is refused");
+  require(!check::error_of([&] { (void)krea2::plan_edit_sigmas({}, 8, 4096, false, 1.5f); }).empty(),
+          "a denoise over one is refused");
+}
+
 }
 
 int main() {
   return check::run("krea2_schedule", [] {
-    test_matches_reference(check::data("krea2/parity/krea2_schedule_fixture.safetensors"));
+    // What needs no fixture runs first, so a machine without the parity file still checks the
+    // arithmetic rather than reporting the whole test skipped.
     test_distilled_ignores_resolution();
+    test_edit_walks_the_bottom();
+    test_matches_reference(check::data("krea2/parity/krea2_schedule_fixture.safetensors"));
   });
 }

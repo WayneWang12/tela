@@ -289,14 +289,6 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const float ku = number<float>(key, value, value);
     if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
     options.pack.keyframe_until = ku;
-  } else if (key == "canvas") {
-    set_opt_path(options.canvas, key, value);
-  } else if (key == "mask") {
-    options.mask = engine::inpaint::parse_mask_spec(key, value);
-  } else if (key == "denoise") {
-    const float d = number<float>(key, value, value);
-    if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
-    options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
     static constexpr std::pair<std::string_view, engine::DiffDiffusion> k_diff[] = {
         {"auto", engine::DiffDiffusion::auto_}, {"on", engine::DiffDiffusion::on}, {"1", engine::DiffDiffusion::on},
@@ -374,6 +366,8 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       options.has_explicit_knots = true;
     } else if (norm == "megapixels") {
       options.pack.megapixels = options.megapixels;
+    } else if (norm == "denoise") {
+      options.pack.denoise = options.denoise;
     }
     return;
   }

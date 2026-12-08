@@ -19,6 +19,7 @@ using parse::fail;
 using parse::named;
 using parse::number;
 using parse::positive;
+using parse::set_opt_path;
 using parse::set_path;
 using parse::split;
 using parse::split_pair;
@@ -229,15 +230,23 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_megapixels = true;
     return true;
   }
+  if (norm == "canvas") { set_opt_path(opts.canvas, norm, value); return true; }
+  if (norm == "mask") { opts.mask = inpaint::parse_mask_spec(norm, value); return true; }
+  if (norm == "denoise") {
+    const float d = number<float>(norm, value, value);
+    if (!(d > 0.f && d <= 1.f)) fail(norm, value, "must be in (0, 1]");
+    opts.denoise = d;
+    return true;
+  }
   return false;
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 28> k_keys = {
+  static constexpr std::array<std::string_view, 31> k_keys = {
       "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
       "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
       "one-shot", "oneshot", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-      "quant", "sampler", "steps", "megapixels", "deterministic",
+      "quant", "sampler", "steps", "megapixels", "deterministic", "canvas", "mask", "denoise",
   };
   return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
 }

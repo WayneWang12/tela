@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/inpaint.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
@@ -40,6 +41,11 @@ struct Options {
   bool is_preload_codecs = false;
   bool is_oneshot = false;
   bool is_deterministic = false;
+  // An image or video to start from instead of noise, which part of it to keep, and how far from
+  // it a render may travel. Every family that edits reads these; one that cannot refuses them.
+  std::filesystem::path canvas;
+  MaskSpec mask;
+  float denoise = 1.0f;
   int steps = 0;
   float cfg_scale = 0.0f;
   std::string prompt_neg;

@@ -51,12 +51,23 @@ void layer_segments(int tokens, int layers, std::int32_t* out, cudaStream_t stre
 
 }
 
+namespace latent {
+
+// Flow matching's forward process. A latent at noise level `sigma` is the clean one and pure noise
+// mixed in that proportion, so an edit that starts part-way down the ladder starts here. `state`
+// holds the noise on the way in and the mixture on the way out.
+void renoise(float* state, const float* clean, std::size_t count, float sigma, cudaStream_t stream);
+
+}
+
 namespace patch {
 
 // Latent plane <-> transformer token. A token covers a `patch`-square of the latent grid and holds
 // it channel-major: element `(c, i, j)` of the square sits at `c * patch^2 + i * patch + j`. The
 // grid is in tokens, so the latent plane is `patch * height` by `patch * width`.
 void fold(const float* latent, int channels, int patch, int height, int width, __nv_bfloat16* tokens,
+          cudaStream_t stream);
+void fold(const float* latent, int channels, int patch, int height, int width, float* tokens,
           cudaStream_t stream);
 void unfold(const float* tokens, int channels, int patch, int height, int width, float* latent,
             cudaStream_t stream);

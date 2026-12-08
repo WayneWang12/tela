@@ -393,7 +393,8 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
         upload(pass.text.states.data(), pass.text.states.size() * sizeof(__nv_bfloat16)));
     pass.cache.rows = pass.plan.rows;
     pass.cache.prefix_rows = pass.plan.prefix_rows;
-    pass.cache.kv = static_cast<__nv_bfloat16*>(work.alloc(Cache::bytes(cfg, cfg.blocks, pass.plan.rows), 256));
+    pass.cache.kv = static_cast<__nv_bfloat16*>(
+        work.alloc(kv::bytes(cfg.blocks, cfg.heads, cfg.head_dim, pass.plan.rows), 256));
     widest_rows = std::max(widest_rows, pass.plan.rows);
   }
 

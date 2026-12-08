@@ -77,19 +77,22 @@ int main() {
     require(bad_sampler.find("sampler") != std::string::npos,
             "H3 validate rejects sampler=flowmatch: " + bad_sampler);
 
+    // Editing an image is not one family's idea, so what to start from, what of it to keep and how
+    // far to travel are engine options every family answers for. A family that cannot edit refuses
+    // them rather than ignoring them, which is what makes them safe to accept here.
+    const engine::Options editing = parse_eng({"canvas=a.png", "mask=m.png", "denoise=0.7"});
+    require(editing.canvas == "a.png", "canvas lands on the engine option, not in extra");
+    require(editing.mask.path == "m.png", "mask lands on the engine option, not in extra");
+    require(std::fabs(editing.denoise - 0.7f) < 1e-6f, "denoise lands on the engine option");
+    require(editing.extra.empty(), "editing flags do not spill into opts.extra");
+
     const engine::Options with_h3 = parse_eng({
-        "canvas=a.png",
-        "mask=m.png",
-        "denoise=0.7",
         "knots=1,0.5,0",
         "spark=on",
         "quant=vae-video-dec=int8",
         "lora=r.safetensors:0.5:ref",
     });
     const std::vector<std::string> expected_extra = {
-        "canvas=a.png",
-        "mask=m.png",
-        "denoise=0.7",
         "knots=1,0.5,0",
         "spark=on",
         "quant=vae-video-dec=int8",

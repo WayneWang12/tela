@@ -42,6 +42,12 @@ struct Options : engine::Options {
   std::vector<float> knots;
   // How large a reference picture is encoded. See `k_default_ref_megapixels` for why it moves.
   double ref_megapixels = k_default_ref_megapixels;
+  // How the references reach the blocks. Off, they ride in the sequence and see the prompt and the
+  // noisy image along with each other. On, they are encoded once into keys and values and see only
+  // each other, which is what ai-toolkit's `kv_cache` option trains an adapter to expect -- and it
+  // is also the faster path, since one pass replaces one per step. An adapter wants the mode it was
+  // trained under; the reference implementation defaults this off, so this does too.
+  bool ref_kv_cache = false;
 };
 
 Options resolve(const engine::Options& base);

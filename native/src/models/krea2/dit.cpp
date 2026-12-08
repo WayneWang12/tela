@@ -1,5 +1,7 @@
 #include "models/krea2/dit.h"
 
+#include "models/common/kv_cache.h"
+
 #include "core/check.h"
 #include "kernels/flash/flash.h"
 #include "kernels/norm/norm.h"
@@ -130,9 +132,19 @@ void project_into(nn::Ctx& c, const nn::Linear& lin, nn::Tensor<const __nv_bfloa
 
 // Grouped-query attention with the sigmoid output gate. `rope` is null in the text tower, which
 // takes no rotary embedding, and `segments` is null everywhere except the layerwise stage.
+// Where a block's keys and values come from, or go to. The pass that encodes the reference
+// pictures writes its own into `out`; a sampling step reads those back as extra attention keys
+// through `in`. Never both, and neither when a render carries no references.
+struct Slot {
+  const __nv_bfloat16* in = nullptr;
+  int in_rows = 0;
+  __nv_bfloat16* out = nullptr;
+};
+
 nn::Tensor<__nv_bfloat16> attend(nn::Ctx& c, const Attn& a, int q_heads, int kv_heads, int head_dim,
                                  int width, float eps, nn::Tensor<const __nv_bfloat16> x,
-                                 const float2* rope, const std::int32_t* segments, int segment_count) {
+                                 const float2* rope, const std::int32_t* segments, int segment_count,
+                                 Slot slot = {}) {
   const int rows = x.rows;
   const int stride = (q_heads + 2 * kv_heads) * head_dim;
   auto qkv = c.alloc<__nv_bfloat16>(rows, stride);
@@ -161,6 +173,8 @@ nn::Tensor<__nv_bfloat16> attend(nn::Ctx& c, const Attn& a, int q_heads, int kv_
       args.rope_pairs = head_dim / 2;
     }
     if (segments != nullptr) args.with_segments(segments, segment_count);
+    if (slot.in != nullptr) args.prefix_kv(slot.in, slot.in_rows);
+    if (slot.out != nullptr) args.write_kv(slot.out);
     flash::attend(args, c.stream);
     attn::gate_sigmoid(attended.data, gate.data, attended.numel(), c.stream);
   }
@@ -184,24 +198,24 @@ void run_text_block(nn::Ctx& c, const Config& cfg, const TextBlock& b, nn::Tenso
   mlp.add_to(c, post, h);
 }
 
-void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout, const Mod& mod,
-                nn::Tensor<__nv_bfloat16> h, const float2* rope, nn::Tensor<__nv_bfloat16> out) {
-  const int hidden = cfg.hidden, rows = h.rows;
+// Which side of the reference cache a pass is on. Encoding the references writes their keys and
+// values into it; every sampling step then reads them back. A render without references, or one
+// that carries them in its own sequence instead, does neither.
+enum class RefKv { none, fill, read };
 
-  // With a reference span the sequence modulates in two halves: everything up to the split from the
-  // step's own timestep, the references from zero. One range table drives the shift, the scale and
-  // the residual gate alike, and with no references there is nothing to pick between.
-  const std::array<norm::Range, 2> spans{norm::Range{0, layout.split(), 0},
-                                         norm::Range{layout.split(), rows, 1}};
-  const norm::Range* ranges = mod.spans > 1 ? spans.data() : nullptr;
-  const int span_count = mod.spans > 1 ? int(spans.size()) : 0;
+// What the block loop leaves outstanding: the last feed-forward's output and the gate that folds it
+// in. A pass that produces an image folds them into the final norm; a pass that only fills the
+// reference cache has no output to fold them into.
+struct Carried {
+  const __nv_bfloat16* y = nullptr;
+  const float* gate = nullptr;
+};
+
+Carried run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Mod& mod,
+                   nn::Tensor<__nv_bfloat16> h, const float2* rope, const norm::Range* ranges_dev,
+                   int span_count, const kv::Cache& refs, RefKv side) {
+  const int hidden = cfg.hidden, rows = h.rows;
   const int span_stride = cfg.mod_rows();
-  auto* ranges_dev = ranges != nullptr
-                         ? static_cast<norm::Range*>(c.alloc<norm::Range>(span_count, 1).data)
-                         : nullptr;
-  if (ranges_dev != nullptr && !c.is_measuring())
-    CUDA_CHECK(cudaMemcpyAsync(ranges_dev, ranges, sizeof(norm::Range) * std::size_t(span_count),
-                               cudaMemcpyHostToDevice, c.stream));
 
   // The first block has no residual to fold in; every later norm folds in the previous block's.
   // `carried` outlives each block's scope so the feed-forward can write straight into it.
@@ -220,8 +234,14 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
                            part(parts, pre_scale, hidden), span_stride, ranges_dev, span_count, 0, rows,
                            hidden, false, normed.data, c.stream);
 
+    Slot slot{};
+    if (side == RefKv::fill) slot.out = kv::block(refs, cfg.kv_heads, cfg.head_dim, index);
+    if (side == RefKv::read) {
+      slot.in = kv::block(refs, cfg.kv_heads, cfg.head_dim, index);
+      slot.in_rows = refs.prefix_rows;
+    }
     auto projected = attend(c, b.attn, cfg.heads, cfg.kv_heads, cfg.head_dim, hidden, cfg.eps, normed,
-                            rope, nullptr, 0);
+                            rope, nullptr, 0, slot);
 
     auto mlp_in = c.alloc<__nv_bfloat16>(rows, hidden);
     if (!c.is_measuring())
@@ -235,10 +255,17 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
     res_y = carried.data;
     res_gate = part(parts, post_gate, hidden);
   }
+  return {res_y, res_gate};
+}
 
-  // The last block's feed-forward is still outstanding; this pass folds it in, modulates from the
-  // timestep embedding, and keeps only the image rows -- `h` and the residual are indexed globally
-  // while the output is local, so the text rows fall away here.
+// Folds in the last block's outstanding feed-forward, modulates from the timestep embedding, and
+// keeps only the image rows -- `h` and the residual are indexed globally while the output is local,
+// so the text rows fall away here.
+void finish(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout, const Mod& mod,
+            nn::Tensor<__nv_bfloat16> h, Carried carried, nn::Tensor<__nv_bfloat16> out) {
+  const int hidden = cfg.hidden;
+  const __nv_bfloat16* res_y = carried.y;
+  const float* res_gate = carried.gate;
   const int image_rows = layout.grid.tokens();
   auto tail = c.alloc<__nv_bfloat16>(image_rows, hidden);
   if (!c.is_measuring())
@@ -309,57 +336,102 @@ void pack(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
     throw std::runtime_error("krea2::pack: the text is " + std::to_string(text.rows) + "x" +
                              std::to_string(text.cols) + ", wanted " + std::to_string(layout.text_rows) +
                              "x" + std::to_string(cfg.hidden));
-  const int image_rows = layout.grid.tokens() + layout.ref_rows();
-  if (latents.rows != image_rows || latents.cols != cfg.patch_elems())
-    throw std::runtime_error("krea2::pack: the latents are " + std::to_string(latents.rows) + "x" +
-                             std::to_string(latents.cols) + ", wanted " + std::to_string(image_rows) +
-                             "x" + std::to_string(cfg.patch_elems()));
-  if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
+  // How many image rows there are is the caller's: the target alone when the references are cached
+  // as keys, the target and the references together when they ride in the sequence.
+  if (latents.cols != cfg.patch_elems())
+    throw std::runtime_error("krea2::pack: the latents are " + std::to_string(latents.cols) +
+                             " wide, wanted " + std::to_string(cfg.patch_elems()));
+  if (joint.rows != layout.text_rows + latents.rows || joint.cols != cfg.hidden)
     throw std::runtime_error("krea2::pack: the joint is " + std::to_string(joint.rows) + "x" +
-                             std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
-                             "x" + std::to_string(cfg.hidden));
+                             std::to_string(joint.cols) + ", wanted " +
+                             std::to_string(layout.text_rows + latents.rows) + "x" +
+                             std::to_string(cfg.hidden));
 
   nn::Tensor<__nv_bfloat16> image{joint.data + std::size_t(layout.text_rows) * std::size_t(cfg.hidden),
                                   latents.rows, cfg.hidden};
-  w.first.w.forward(c, latents, image);
-  if (!c.is_measuring()) {
-    bias::add(image.data, w.first.bias, image.rows, image.cols, c.stream);
+  project_latents(c, cfg, w, latents, image);
+  if (!c.is_measuring())
     CUDA_CHECK(cudaMemcpyAsync(joint.data, text.data, text.bytes(), cudaMemcpyDeviceToDevice, c.stream));
-  }
+}
+
+void project_latents(nn::Ctx& c, const Config& cfg, const Weights& w,
+                     nn::Tensor<const __nv_bfloat16> latents, nn::Tensor<__nv_bfloat16> out) {
+  w.first.w.forward(c, latents, out);
+  if (!c.is_measuring()) bias::add(out.data, w.first.bias, out.rows, out.cols, c.stream);
 }
 
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
              const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
-             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, nn::Tensor<__nv_bfloat16> out) {
-  if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
+             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const kv::Cache& refs,
+             nn::Tensor<__nv_bfloat16> out) {
+  // Cached references never enter the sequence: they are attention keys the blocks reach for, so
+  // the rows here stop at the split. Carried ones ride at the end of it.
+  const bool cached = !refs.empty();
+  const int want_rows = cached ? layout.split() : layout.rows();
+  if (joint.rows != want_rows || joint.cols != cfg.hidden)
     throw std::runtime_error("krea2::forward: joint is " + std::to_string(joint.rows) + "x" +
-                             std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
-                             "x" + std::to_string(cfg.hidden));
+                             std::to_string(joint.cols) + ", wanted " + std::to_string(want_rows) + "x" +
+                             std::to_string(cfg.hidden));
   if (int(w.blocks.size()) != cfg.blocks)
     throw std::runtime_error("krea2::forward: the weights hold " + std::to_string(w.blocks.size()) +
                              " blocks but the config says " + std::to_string(cfg.blocks));
 
-  // The layout decides how many modulation spans there are; the embeddings are the data that fills
-  // them. Measuring a forward passes neither, so only a real run is checked for the pair.
-  const int spans = layout.ref_rows() > 0 ? 2 : 1;
+  // Only references carried in the sequence split the modulation; cached ones took their timestep
+  // of zero when they were encoded, and what is left here is uniform. The embeddings are the data
+  // that fills the spans, and measuring a forward passes neither, so only a real run is paired up.
+  const int spans = (!cached && layout.ref_rows() > 0) ? 2 : 1;
   if (!c.is_measuring() && (spans > 1) != (zero_emb != nullptr))
     throw std::runtime_error("krea2::forward: a reference span needs the zero timestep embedding, and "
                              "a sequence without one has nothing to condition at zero");
   const Mod mod = make_mod(c, cfg, w, time_emb, zero_emb, spans);
+
+  // One range table drives the shift, the scale and the residual gate alike.
+  const std::array<norm::Range, 2> ranges{norm::Range{0, layout.split(), 0},
+                                          norm::Range{layout.split(), layout.rows(), 1}};
+  const int span_count = spans > 1 ? int(ranges.size()) : 0;
+  auto* ranges_dev =
+      span_count > 0 ? static_cast<norm::Range*>(c.alloc<norm::Range>(span_count, 1).data) : nullptr;
+  if (ranges_dev != nullptr && !c.is_measuring())
+    CUDA_CHECK(cudaMemcpyAsync(ranges_dev, ranges.data(), sizeof(norm::Range) * std::size_t(span_count),
+                               cudaMemcpyHostToDevice, c.stream));
 
   // The residual chain writes through `h`, so it starts as a copy the caller still owns.
   auto h = c.alloc<__nv_bfloat16>(joint.rows, cfg.hidden);
   if (!c.is_measuring())
     CUDA_CHECK(cudaMemcpyAsync(h.data, joint.data, h.bytes(), cudaMemcpyDeviceToDevice, c.stream));
 
-  run_blocks(c, cfg, w, layout, mod, h, rope, out);
+  const Carried carried = run_blocks(c, cfg, w, mod, h, rope, ranges_dev, span_count, refs,
+                                     cached ? RefKv::read : RefKv::none);
+  finish(c, cfg, w, layout, mod, h, carried, out);
+}
+
+void fill_ref_cache(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
+                    const __nv_bfloat16* zero_emb, nn::Tensor<const __nv_bfloat16> refs,
+                    const float2* rope, kv::Cache& cache) {
+  const int rows = layout.ref_rows();
+  if (rows <= 0) throw std::runtime_error("krea2::fill_ref_cache: the layout carries no references");
+  if (refs.rows != rows || refs.cols != cfg.hidden)
+    throw std::runtime_error("krea2::fill_ref_cache: the references are " + std::to_string(refs.rows) +
+                             "x" + std::to_string(refs.cols) + ", wanted " + std::to_string(rows) + "x" +
+                             std::to_string(cfg.hidden));
+  cache.rows = rows;
+  cache.prefix_rows = rows;
+
+  // A reference is clean, so every one of its rows modulates from a timestep of zero and there is
+  // nothing to split. Alone in the sequence, the references attend to each other and to nothing
+  // else -- which is the isolation the adapters trained under kv_cache were taught to expect.
+  const Mod mod = make_mod(c, cfg, w, zero_emb, nullptr, 1);
+  auto h = c.alloc<__nv_bfloat16>(rows, cfg.hidden);
+  if (!c.is_measuring())
+    CUDA_CHECK(cudaMemcpyAsync(h.data, refs.data, h.bytes(), cudaMemcpyDeviceToDevice, c.stream));
+  run_blocks(c, cfg, w, mod, h, rope, nullptr, 0, cache, RefKv::fill);
 }
 
 std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
   nn::Ctx c = nn::Ctx::measure();
+  const int image_rows = layout.grid.tokens() + layout.ref_rows();
   pack(c, cfg, w, layout, {nullptr, layout.text_rows, cfg.hidden},
-       {nullptr, layout.grid.tokens() + layout.ref_rows(), cfg.patch_elems()},
-       {nullptr, layout.rows(), cfg.hidden});
+       {nullptr, image_rows, cfg.patch_elems()}, {nullptr, layout.text_rows + image_rows, cfg.hidden});
   return c.total_bytes();
 }
 
@@ -369,10 +441,24 @@ std::size_t text_scratch_bytes(const Config& cfg, const Weights& w, int text_row
   return c.total_bytes();
 }
 
-std::size_t scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
+std::size_t scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout, bool cached_refs) {
   nn::Ctx c = nn::Ctx::measure();
   auto out = c.alloc<__nv_bfloat16>(layout.grid.tokens(), cfg.patch_elems());
-  forward(c, cfg, w, layout, nullptr, nullptr, {nullptr, layout.rows(), cfg.hidden}, nullptr, out);
+  const kv::Cache refs =
+      cached_refs ? kv::Cache{nullptr, layout.ref_rows(), layout.ref_rows()} : kv::Cache{};
+  const int rows = cached_refs ? layout.split() : layout.rows();
+  forward(c, cfg, w, layout, nullptr, nullptr, {nullptr, rows, cfg.hidden}, nullptr, refs, out);
+  return c.total_bytes();
+}
+
+std::size_t ref_cache_bytes(const Config& cfg, const Layout& layout) {
+  return kv::bytes(cfg.blocks, cfg.kv_heads, cfg.head_dim, layout.ref_rows());
+}
+
+std::size_t ref_cache_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
+  nn::Ctx c = nn::Ctx::measure();
+  kv::Cache cache{nullptr, layout.ref_rows(), layout.ref_rows()};
+  fill_ref_cache(c, cfg, w, layout, nullptr, {nullptr, layout.ref_rows(), cfg.hidden}, nullptr, cache);
   return c.total_bytes();
 }
 

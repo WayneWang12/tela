@@ -1,5 +1,7 @@
 #include "models/krea2/pipeline.h"
 
+#include "models/common/kv_cache.h"
+
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
@@ -384,9 +386,14 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
       work.alloc(std::size_t(plan.rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
   auto* out_dev = static_cast<__nv_bfloat16*>(work.alloc(image_floats * sizeof(__nv_bfloat16), 256));
 
+  // Cached references never enter the sequence, so a step packs and attends over the target alone.
+  const bool cached_refs = opts.ref_kv_cache && plan.ref_rows() > 0;
+  const int step_rows = cached_refs ? plan.split() : plan.rows();
+  const int step_image_rows = cached_refs ? image_rows : int(joint_image_rows);
+
   const std::size_t pack_bytes = std::max<std::size_t>(pack_scratch_bytes(cfg, dev->weights, plan), 256);
   void* pack_mem = work.alloc(pack_bytes, 256);
-  const std::size_t step_bytes = scratch_bytes(cfg, dev->weights, plan);
+  const std::size_t step_bytes = scratch_bytes(cfg, dev->weights, plan, cached_refs);
   void* step_mem = work.alloc(step_bytes, 256);
 
   // A named ladder is the schedule; `--distilled` only picks which formula stands in for one. An
@@ -464,6 +471,32 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
         upload(at_zero.data(), at_zero.size() * sizeof(__nv_bfloat16)));
   }
 
+  // Encoding the references once: they are clean and attend only to each other, so what every step
+  // needs from them is the same keys and values, and recomputing those per step would only cost
+  // time. `rope_dev` holds the whole layout's rotation and the references' slice of it starts at
+  // the split.
+  kv::Cache ref_cache{};
+  if (cached_refs) {
+    ref_cache.kv = static_cast<__nv_bfloat16*>(work.alloc(ref_cache_bytes(cfg, plan), 256));
+    const std::size_t ref_scratch =
+        std::max<std::size_t>(ref_cache_scratch_bytes(cfg, dev->weights, plan), 256);
+    void* ref_mem = work.alloc(ref_scratch, 256);
+    auto* ref_joint = static_cast<__nv_bfloat16*>(
+        work.alloc(std::size_t(plan.ref_rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
+
+    nn::Ctx rc = nn::Ctx::over(ref_mem, ref_scratch, stream);
+    const nn::Tensor<const __nv_bfloat16> ref_latents{
+        latents + std::size_t(image_rows) * std::size_t(cfg.patch_elems()), plan.ref_rows(),
+        cfg.patch_elems()};
+    project_latents(rc, cfg, dev->weights, ref_latents, {ref_joint, plan.ref_rows(), cfg.hidden});
+    fill_ref_cache(rc, cfg, dev->weights, plan, zero_dev, {ref_joint, plan.ref_rows(), cfg.hidden},
+                   rope_dev + std::size_t(plan.split()) * std::size_t(cfg.head_dim / 2), ref_cache);
+  }
+
+  // Cached references took their timestep of zero when they were encoded, so what is left in the
+  // step's sequence is uniform and there is nothing there to condition at zero.
+  const __nv_bfloat16* step_zero = cached_refs ? nullptr : zero_dev;
+
   engine::RenderResult result{};
   result.step_ms.reserve(std::size_t(steps));
   const double sample_start = now_ms();
@@ -490,10 +523,10 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
 
     nn::Ctx pc = nn::Ctx::over(pack_mem, pack_bytes, stream);
     pack(pc, cfg, dev->weights, plan, {text_kept, text.rows, cfg.hidden},
-         {latents, int(joint_image_rows), cfg.patch_elems()}, {joint_dev, plan.rows(), cfg.hidden});
+         {latents, step_image_rows, cfg.patch_elems()}, {joint_dev, step_rows, cfg.hidden});
     nn::Ctx c = nn::Ctx::over(step_mem, step_bytes, stream);
-    forward(c, cfg, dev->weights, plan, time_dev, zero_dev, {joint_dev, plan.rows(), cfg.hidden}, rope_dev,
-            {out_dev, image_rows, cfg.patch_elems()});
+    forward(c, cfg, dev->weights, plan, time_dev, step_zero, {joint_dev, step_rows, cfg.hidden}, rope_dev,
+            ref_cache, {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
 
     // The flow-matching Euler step for a model that predicts the velocity: `x += dt * velocity`.

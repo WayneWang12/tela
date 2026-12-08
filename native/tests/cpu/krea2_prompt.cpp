@@ -12,10 +12,19 @@ using namespace h3;
 using check::require;
 namespace pf = h3::krea2::prompt_format;
 
+// The builder reads the encoder config only to place a reference picture's vision grid; a prompt
+// with no references never touches it, so these cases pass the merge factor and nothing else.
+text_encoder::Config text_config() {
+  text_encoder::Config cfg{};
+  cfg.spatial_merge = 2;
+  return cfg;
+}
+
 void test_template_matches_the_reference_counts(const std::filesystem::path& tokenizer_dir) {
   const text_encoder::Tokenizer tok(tokenizer_dir);
+  const text_encoder::Config cfg = text_config();
 
-  const pf::Built built = pf::build(tok, "a red apple on a wooden table");
+  const pf::Built built = pf::build(tok, cfg, "a red apple on a wooden table");
   std::printf("  drop_rows=%d kept_rows=%d total=%zu\n", built.drop_rows, built.kept_rows(),
               built.tokens.ids.size());
 
@@ -26,7 +35,7 @@ void test_template_matches_the_reference_counts(const std::filesystem::path& tok
           "the system prefix is " + std::to_string(built.drop_rows) + " tokens, the reference's 34");
   require(built.kept_rows() > pf::k_suffix_rows, "the prompt contributes rows of its own");
 
-  const pf::Built empty = pf::build(tok, "");
+  const pf::Built empty = pf::build(tok, cfg, "");
   require(empty.kept_rows() > pf::k_suffix_rows, "an empty prompt still reads as something");
 
   // Positions count real tokens only, which with the padding left out is the row index.
@@ -44,18 +53,19 @@ void test_template_matches_the_reference_counts(const std::filesystem::path& tok
 
 void test_a_long_prompt_keeps_its_assistant_turn(const std::filesystem::path& tokenizer_dir) {
   const text_encoder::Tokenizer tok(tokenizer_dir);
+  const text_encoder::Config cfg = text_config();
 
   std::string long_prompt;
   for (int i = 0; i < 4000; ++i) long_prompt += "a very long prompt about nothing in particular ";
 
-  const pf::Built built = pf::build(tok, long_prompt);
+  const pf::Built built = pf::build(tok, cfg, long_prompt);
   std::printf("  truncated kept_rows=%d of %d\n", built.kept_rows(), pf::k_max_rows);
   require(built.kept_rows() == pf::k_max_rows,
           "a long prompt fills the block exactly, got " + std::to_string(built.kept_rows()));
 
   // The suffix is what tells the encoder the user's turn ended; losing it to truncation would
   // change what every tapped layer sees.
-  const pf::Built short_built = pf::build(tok, "a red apple on a wooden table");
+  const pf::Built short_built = pf::build(tok, cfg, "a red apple on a wooden table");
   const std::size_t n = std::size_t(pf::k_suffix_rows);
   require(std::vector<std::int32_t>(built.tokens.ids.end() - n, built.tokens.ids.end()) ==
               std::vector<std::int32_t>(short_built.tokens.ids.end() - n, short_built.tokens.ids.end()),
@@ -63,7 +73,7 @@ void test_a_long_prompt_keeps_its_assistant_turn(const std::filesystem::path& to
 
   bool refused = false;
   try {
-    pf::build(tok, "anything", pf::k_suffix_rows);
+    pf::build(tok, cfg, "anything", {}, pf::k_suffix_rows);
   } catch (const std::exception&) {
     refused = true;
   }

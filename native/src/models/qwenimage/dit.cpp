@@ -121,7 +121,7 @@ void attend_decode(const Config& cfg, const Layout& layout, const Block& b,
   a.rope = rope + std::size_t(layout.prefix_rows) * std::size_t(cfg.head_dim / 2);
   a.rope_pairs = cfg.head_dim / 2;
   a.mask = flash::Mask::full;
-  a.prefix = cache.block(cfg, index);
+  a.prefix = kv::block(cache, cfg.heads, cfg.head_dim, index);
   a.prefix_rows = cache.prefix_rows;
   a.prefix_stride = cache.rows;
   flash::attend(a, stream);
@@ -163,7 +163,9 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
     auto attended = c.alloc<__nv_bfloat16>(rows, cfg.q_dim());
     if (!c.is_measuring()) {
       if (decode) attend_decode(cfg, layout, b, qkv, attended, rope, cache, index, c.stream);
-      else attend_prefill(cfg, layout, b, qkv, attended, rope, cache.block(cfg, index), c.stream);
+      else
+        attend_prefill(cfg, layout, b, qkv, attended, rope,
+                       kv::block(cache, cfg.heads, cfg.head_dim, index), c.stream);
     }
 
     auto projected = b.to_out(c, attended);
@@ -188,16 +190,6 @@ void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& l
   w.proj_out.forward(c, tail, out);
 }
 
-}
-
-std::size_t Cache::bytes(const Config& cfg, int blocks, int rows) {
-  return std::size_t(blocks) * 2 * std::size_t(cfg.heads) * std::size_t(rows) *
-         std::size_t(cfg.head_dim) * sizeof(__nv_bfloat16);
-}
-
-__nv_bfloat16* Cache::block(const Config& cfg, int index) const {
-  return kv + std::size_t(index) * 2 * std::size_t(cfg.heads) * std::size_t(rows) *
-                  std::size_t(cfg.head_dim);
 }
 
 std::vector<__nv_bfloat16> time_embedding(float timestep) {

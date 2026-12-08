@@ -54,6 +54,10 @@ void apply_extra(Options& opts, std::string_view pair) {
     opts.ref_megapixels = mp;
     return;
   }
+  if (key == "ref-kv-cache") {
+    opts.ref_kv_cache = read_bool(key, value);
+    return;
+  }
   if (key == "knots") {
     opts.knots = schedule::parse_knots(key, value);
     // These families hand the ladder straight to the sampler as `sigma[0..steps]`, so a ladder

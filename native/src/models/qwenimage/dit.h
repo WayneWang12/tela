@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/kv_cache.h"
 #include "models/qwenimage/layout.h"
 #include "models/qwenimage/weights.h"
 #include "nn/ctx.h"
@@ -12,20 +13,9 @@
 
 namespace h3::qwenimage {
 
-// Keys and values for the cacheable prefix, one run per block, in the layout
-// `flash::Args::write_kv` writes and `prefix_kv` reads:
-// [k head][row][head_dim] then [v head][row][head_dim].
-//
-// Prefill writes every row and decode reads back only the leading `prefix_rows` of them, which is
-// why the rows per head stay at the prefill width.
-struct Cache {
-  __nv_bfloat16* kv = nullptr;
-  int rows = 0;        // rows per head actually stored
-  int prefix_rows = 0; // the leading rows decode attends to
-
-  static std::size_t bytes(const Config& cfg, int blocks, int rows);
-  __nv_bfloat16* block(const Config& cfg, int index) const;
-};
+// Rows per head are the prefill width: prefill writes every row and decode reads back only the
+// leading `prefix_rows` of them.
+using Cache = kv::Cache;
 
 // Sinusoidal embedding of `[timestep, 0]`, `cos` in the first half of the channels and `sin` in the
 // second. The t = 0 row is what text and condition-image tokens modulate from, which is what makes

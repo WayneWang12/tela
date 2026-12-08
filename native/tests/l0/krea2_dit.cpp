@@ -4,6 +4,7 @@
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
+#include "models/common/kv_cache.h"
 #include "models/krea2/dit.h"
 
 #include <algorithm>
@@ -144,7 +145,7 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
 
   nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
   krea2::forward(c, cfg, w, layout, time_dev, zero_dev, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
-                 {out_dev, image_rows, cfg.patch_elems()});
+                 {}, {out_dev, image_rows, cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   const std::vector<float> want = read_floats(st, "ref.output.sample");
@@ -157,6 +158,63 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
               double(scratch) / double(1u << 20));
   require(std::isfinite(all.rel_l2) && all.rel_l2 < 2e-2,
           "the edit velocity matches the fp32 reference (rel_l2 " + std::to_string(all.rel_l2) + ")");
+
+  // The cached mode: the references are encoded once into keys and values, and the sampling pass
+  // carries only text and target. The cache itself is what the comparison rests on -- isolating
+  // the references shifts the final image by less than bf16's own error over four blocks, so an
+  // output that matched would not prove the keys were ever isolated, while a wrong key is wrong
+  // here at full size.
+  kv::Cache cache{};
+  cache.kv = static_cast<__nv_bfloat16*>(
+      heap.alloc(krea2::ref_cache_bytes(cfg, layout), 256));
+  const std::size_t fill_scratch =
+      std::max<std::size_t>(krea2::ref_cache_scratch_bytes(cfg, w, layout), 256);
+  void* fill_mem = heap.alloc(fill_scratch, 256);
+
+  auto* ref_joint = static_cast<__nv_bfloat16*>(heap.alloc(
+      std::size_t(layout.ref_rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
+  nn::Ctx fc = nn::Ctx::over(fill_mem, fill_scratch, stream);
+  const nn::Tensor<const __nv_bfloat16> ref_latents{
+      image_dev + std::size_t(image_rows) * std::size_t(cfg.patch_elems()), layout.ref_rows(),
+      cfg.patch_elems()};
+  krea2::project_latents(fc, cfg, w, ref_latents, {ref_joint, layout.ref_rows(), cfg.hidden});
+  krea2::fill_ref_cache(fc, cfg, w, layout, zero_dev, {ref_joint, layout.ref_rows(), cfg.hidden},
+                        rope_dev + std::size_t(layout.split()) * std::size_t(cfg.head_dim / 2), cache);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<float> want_kv = read_floats(st, "cached.ref_kv");
+  const std::vector<__nv_bfloat16> got_kv = download(cache.kv, want_kv.size());
+  require(want_kv.size() ==
+              kv::bytes(cfg.blocks, cfg.kv_heads, cfg.head_dim, layout.ref_rows()) / sizeof(__nv_bfloat16),
+          "the cache is the reference's shape");
+  const Err keys = compare(got_kv, want_kv);
+  std::printf("  ref_kv_cache  : rel_l2=%.4e worst=%.4e (%.2f MiB)\n", keys.rel_l2, keys.worst,
+              double(krea2::ref_cache_bytes(cfg, layout)) / double(1u << 20));
+  require(std::isfinite(keys.rel_l2) && keys.rel_l2 < 2e-2,
+          "the cached keys and values match the reference (rel_l2 " + std::to_string(keys.rel_l2) + ")");
+
+  // And the sampling pass that reads them back: text and target only, no reference rows.
+  auto* step_joint = static_cast<__nv_bfloat16*>(heap.alloc(
+      std::size_t(layout.split()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
+  nn::Ctx spc = nn::Ctx::over(pack_mem, pack_scratch, stream);
+  krea2::pack(spc, cfg, w, layout, {text.data, text_rows, cfg.hidden},
+              {image_dev, image_rows, cfg.patch_elems()}, {step_joint, layout.split(), cfg.hidden});
+
+  const std::size_t cached_scratch = krea2::scratch_bytes(cfg, w, layout, true);
+  void* cached_mem = heap.alloc(cached_scratch, 256);
+  auto* cached_out = static_cast<__nv_bfloat16*>(heap.alloc(
+      std::size_t(image_rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
+  nn::Ctx cc = nn::Ctx::over(cached_mem, cached_scratch, stream);
+  krea2::forward(cc, cfg, w, layout, time_dev, nullptr, {step_joint, layout.split(), cfg.hidden},
+                 rope_dev, cache, {cached_out, image_rows, cfg.patch_elems()});
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const Err through = compare(download(cached_out, got.size()), read_floats(st, "cached.output.sample"));
+  std::printf("  forward+cache : rel_l2=%.4e worst=%.4e (scratch %.2f MiB)\n", through.rel_l2,
+              through.worst, double(cached_scratch) / double(1u << 20));
+  require(std::isfinite(through.rel_l2) && through.rel_l2 < 2e-2,
+          "the cached edit velocity matches the fp32 reference (rel_l2 " +
+              std::to_string(through.rel_l2) + ")");
 
   // A reference span that changed nothing would let a port that ignored it pass this.
   const Err moved = compare(got, read_floats(st, "nopad.output.sample"));
@@ -255,7 +313,7 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
 
   nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
   krea2::forward(c, cfg, w, layout, time_dev, nullptr, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
-                 {out_dev, layout.grid.tokens(), cfg.patch_elems()});
+                 {}, {out_dev, layout.grid.tokens(), cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   const std::vector<float> want = read_floats(st, "nopad.output.sample");

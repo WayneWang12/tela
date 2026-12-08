@@ -24,6 +24,7 @@ import struct
 
 import torch
 import torch.nn.functional as F
+from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
 from safetensors.torch import save_file
 
@@ -89,7 +90,58 @@ def ref_position_ids(text_len, image_len, ref_grids):
     return torch.cat(rows, dim=0)
 
 
-def forward_with_refs(model, hidden, ref_tokens, encoder, timestep, ids, split):
+def precompute_ref_kv(model, ref_tokens, timestep, ref_ids):
+    """The references alone through the blocks at t = 0, keeping each block's keys and values.
+
+    This is the pass the cached mode runs once before sampling. Nothing is recomputed here: the
+    keys come out of the model's own projection and norm through a hook, and the rotation is the
+    same `apply_rotary_emb` the attention processor calls, so what is dumped is what the reference
+    implementation would hand to its attention.
+
+    Each block's run is laid out the way tela's cache holds it: every key head's rows, then every
+    value head's."""
+    zero = model.time_embed(torch.zeros_like(timestep), dtype=ref_tokens.dtype)
+    temb0 = model.time_mod_proj(F.gelu(zero, approximate="tanh"))
+    h = model.img_in(ref_tokens)
+    rotary = model.rotary_emb(ref_ids)
+
+    runs = []
+    for block in model.transformer_blocks:
+        grab = {}
+        hooks = [
+            block.attn.to_k.register_forward_hook(lambda _m, _i, o: grab.__setitem__("k", o)),
+            block.attn.to_v.register_forward_hook(lambda _m, _i, o: grab.__setitem__("v", o)),
+        ]
+        h = block(h, temb0, rotary, None)
+        for hook in hooks:
+            hook.remove()
+
+        heads, dim = block.attn.num_kv_heads, block.attn.head_dim
+        key = apply_rotary_emb(block.attn.norm_k(grab["k"].unflatten(-1, (heads, dim))), rotary,
+                               sequence_dim=1)
+        value = grab["v"].unflatten(-1, (heads, dim))
+        # tela's kernel rotates channel `j` against `j + head_dim/2` where this rotates `2j`
+        # against `2j + 1`, and it reorders the key projection once at load rather than per step.
+        # So its cache holds the even channels then the odd ones. Values carry no rotation and are
+        # not reordered, which is why only the keys are touched here.
+        key = torch.cat([key[..., 0::2], key[..., 1::2]], dim=-1)
+        runs.append(torch.cat([key[0].transpose(0, 1), value[0].transpose(0, 1)], dim=0))
+    return torch.stack(runs)
+
+
+def isolation_mask(total, split, device):
+    """Reference rows attend only to each other; everything else attends to everything.
+
+    This is what an adapter trained with ai-toolkit's `kv_cache` was shown, and it is also exactly
+    what precomputing the references' keys and values once and appending them as extra keys
+    computes -- the references never see the prompt or the noisy image either way, so their own
+    states, and the keys that come off them, do not depend on the rest of the sequence."""
+    mask = torch.ones(total, total, dtype=torch.bool, device=device)
+    mask[split:, :split] = False
+    return mask[None, None]
+
+
+def forward_with_refs(model, hidden, ref_tokens, encoder, timestep, ids, split, mask=None):
     """The reference implementation's edit forward, built out of the stock modules.
 
     Nothing here is reimplemented: the block's modulation already broadcasts over the sequence, so
@@ -111,7 +163,7 @@ def forward_with_refs(model, hidden, ref_tokens, encoder, timestep, ids, split):
 
     rotary = model.rotary_emb(ids)
     for block in model.transformer_blocks:
-        h = block(h, per_token, rotary, None)
+        h = block(h, per_token, rotary, mask)
     h = h[:, text.shape[1] :]
     return model.final_layer(h, temb)[:, : hidden.shape[1]]
 
@@ -328,6 +380,29 @@ def main():
     ref_capture["ref.input.ref_tokens"] = ref_tokens
     ref_capture["ref.input.position_ids"] = ref_ids
     captured.clear()
+
+    # The same edit under the isolation an adapter trained with `kv_cache` expects, which is the
+    # path that precomputes the references' keys and values instead of carrying their rows.
+    with torch.no_grad():
+        cached_out = forward_with_refs(
+            model, hidden, ref_tokens, trimmed, timestep, ref_ids, split,
+            mask=isolation_mask(ref_ids.shape[0], split, device),
+        )
+    ref_capture["cached.output.sample"] = cached_out
+    with torch.no_grad():
+        ref_capture["cached.ref_kv"] = precompute_ref_kv(
+            model, ref_tokens, timestep, ref_ids[split:]
+        )
+    captured.clear()
+
+    # Isolation shifts the output only at one remove -- through the keys the target attends to --
+    # so on four blocks it lands under bf16's own error and the output alone cannot tell the two
+    # modes apart. The keys and values above are what actually pins the cached path down; this is
+    # here to say so, and to catch a reference implementation where isolation did nothing at all.
+    apart = (cached_out - ref_out).abs().max().item()
+    print(f"isolating the references moved the output by absmax {apart:.3e} (under bf16 noise)")
+    if apart == 0.0:
+        raise SystemExit("isolation changed nothing at all; the mask cannot be reaching attention")
 
     # A reference span that changed nothing would make the whole fixture vacuous.
     moved = (ref_out - nopad_out).abs().max().item()

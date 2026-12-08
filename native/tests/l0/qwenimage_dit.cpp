@@ -152,11 +152,11 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
   cache.rows = layout.rows;
   cache.prefix_rows = layout.prefix_rows;
   cache.kv = static_cast<__nv_bfloat16*>(
-      heap.alloc(qwenimage::Cache::bytes(cfg, cfg.blocks, layout.rows), 256));
+      heap.alloc(kv::bytes(cfg.blocks, cfg.heads, cfg.head_dim, layout.rows), 256));
 
   const std::size_t scratch = qwenimage::scratch_bytes(cfg, w, layout, false);
   std::printf("  prefill scratch = %.2f MiB, kv cache = %.2f MiB\n", double(scratch) / double(1u << 20),
-              double(qwenimage::Cache::bytes(cfg, cfg.blocks, layout.rows)) / double(1u << 20));
+              double(kv::bytes(cfg.blocks, cfg.heads, cfg.head_dim, layout.rows)) / double(1u << 20));
   void* scratch_dev = heap.alloc(scratch, 256);
   auto* out_dev = static_cast<__nv_bfloat16*>(
       heap.alloc(std::size_t(layout.rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));

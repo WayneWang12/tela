@@ -60,9 +60,37 @@ void test_the_boolean_spellings() {
     require(!resolve({no}).distilled, std::string(no) + " turns it off");
 }
 
+// The official eight-step ladder a distilled Qwen-Image/Krea checkpoint ships, which no formula
+// over the token count reproduces -- which is the whole reason the option exists.
+constexpr const char* k_turbo_ladder =
+    "knots=1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0";
+
+void test_an_explicit_ladder_is_the_schedule() {
+  const krea2::Options opts = resolve({k_turbo_ladder});
+  require(opts.knots.size() == 9, "every sigma is kept, got " + std::to_string(opts.knots.size()));
+  require(opts.steps == 8, "the ladder says how many steps there are, got " + std::to_string(opts.steps));
+  require(opts.knots.front() == 1.f && opts.knots.back() == 0.f, "it runs from one down to zero");
+  require(opts.knots[6] > 0.70f && opts.knots[6] < 0.71f, "the values are the ones given, not resampled");
+
+  // A step count given alongside it would only disagree with it.
+  engine::Options base;
+  base.steps = 40;
+  require(resolve({k_turbo_ladder}, base).steps == 8, "the ladder wins over an explicit --steps");
+}
+
 void test_what_is_refused() {
-  const std::string unknown = refusal({"knots=0.9,0.5"});
-  require(unknown.find("knots") != std::string::npos,
+  // Too short, not decreasing, repeated, out of range, not a number, and -- the one that would
+  // otherwise render a half-denoised image -- a ladder that stops above zero.
+  for (const char* bad : {"knots=0.5", "knots=0.2,0.8,0", "knots=1.0,1.0,0", "knots=2.0,0.5,0",
+                          "knots=1.0,abc,0", "knots=0.9,0.5"}) {
+    const std::string message = refusal({bad});
+    require(!message.empty(), std::string(bad) + " is refused");
+    require(message.find("knots") != std::string::npos,
+            std::string(bad) + " is refused by name, got \"" + message + "\"");
+  }
+
+  const std::string unknown = refusal({"step-cache=reuse"});
+  require(unknown.find("step-cache") != std::string::npos,
           "an option this family does not read is refused by name, got \"" + unknown + "\"");
   const std::string bad_bool = refusal({"distilled=maybe"});
   require(bad_bool.find("on or off") != std::string::npos,
@@ -79,6 +107,7 @@ int main() {
     test_defaults_come_from_the_turbo_checkpoint();
     test_an_explicit_value_wins();
     test_the_boolean_spellings();
+    test_an_explicit_ladder_is_the_schedule();
     test_what_is_refused();
   });
 }

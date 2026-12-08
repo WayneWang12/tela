@@ -244,6 +244,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const double megapixels = opts.megapixels > 0.0 ? opts.megapixels : k_default_megapixels;
   const int side = snap_down(int(std::lround(std::sqrt(megapixels * 1e6))));
   const int steps = opts.steps > 0 ? opts.steps : k_default_steps;
+  H3_CHECK(opts.knots.empty() || int(opts.knots.size()) == steps + 1,
+           "qwen-image: --knots gives " + std::to_string(opts.knots.size()) + " sigmas for " +
+               std::to_string(steps) + " steps");
   const float cfg_scale = in.cfg_scale > 0.f ? in.cfg_scale : opts.cfg_scale;
   // Guidance needs both a scale above one and a negative prompt to guide against, which is the
   // reference's own condition; the second pass is skipped otherwise.
@@ -409,7 +412,10 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   void* pack_mem = work.alloc(pack_bytes, 256);
   void* step_mem = work.alloc(std::max(prefill_bytes, decode_bytes), 256);
 
-  const std::vector<float> sigmas = plan_sigmas(steps, target_rows);
+  // A distilled checkpoint ships its own ladder; nothing in the weights distinguishes it from the
+  // base model's, so `--knots` is how a render says which one it is holding.
+  const std::vector<float> sigmas =
+      opts.knots.empty() ? plan_sigmas(steps, target_rows) : opts.knots;
   // Every step's timestep embedding goes up in one copy, so the loop neither allocates nor waits on
   // a host buffer it is about to drop.
   std::vector<__nv_bfloat16> time_host;
@@ -533,23 +539,17 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
 }
 
 void validate(const engine::Options& base) {
+  // Reading the family's own options here as well as at configure time is what lets the engine
+  // tell, from the flags alone, whether a request was meant for this family.
+  const Options opts = resolve(base);
   if (!base.loras.empty()) fail("--lora is not supported yet");
-  if (base.steps == 1) fail("--steps 1 has no schedule to stretch; use two or more");
+  // An explicit ladder is the schedule, so there is nothing left to stretch and one step is fine.
+  if (opts.knots.empty() && base.steps == 1)
+    fail("--steps 1 has no schedule to stretch; use two or more, or name the ladder with --knots");
   if (base.steps < 0) fail("--steps must not be negative");
   if (base.megapixels < 0.0) fail("--size must not be negative");
 }
 
-}
-
-Options resolve(const engine::Options& base) {
-  Options out;
-  static_cast<engine::Options&>(out) = base;
-  if (!base.has_explicit_text_encoder) out.text_encoder = k_text_bf16_file;
-  if (base.text_encoder.empty()) out.text_encoder = k_text_bf16_file;
-  if (!base.has_explicit_cfg && base.cfg_scale <= 0.f) out.cfg_scale = k_default_cfg;
-  if (base.steps <= 0) out.steps = k_default_steps;
-  if (base.megapixels <= 0.0) out.megapixels = k_default_megapixels;
-  return out;
 }
 
 const engine::Family& family() {

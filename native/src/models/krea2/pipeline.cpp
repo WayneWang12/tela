@@ -211,6 +211,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const double megapixels = opts.megapixels > 0.0 ? opts.megapixels : k_default_megapixels;
   const int side = snap_down(int(std::lround(std::sqrt(megapixels * 1e6))));
   const int steps = opts.steps > 0 ? opts.steps : k_default_steps;
+  H3_CHECK(opts.knots.empty() || int(opts.knots.size()) == steps + 1,
+           "krea2: --knots gives " + std::to_string(opts.knots.size()) + " sigmas for " +
+               std::to_string(steps) + " steps");
   const int out_w = in.width > 0 ? snap_down(in.width) : side;
   const int out_h = in.height > 0 ? snap_down(in.height) : side;
 
@@ -291,7 +294,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const std::size_t step_bytes = scratch_bytes(cfg, dev->weights, plan);
   void* step_mem = work.alloc(step_bytes, 256);
 
-  const std::vector<float> sigmas = plan_sigmas(steps, image_rows, opts.distilled);
+  // A named ladder is the schedule; `--distilled` only picks which formula stands in for one.
+  const std::vector<float> sigmas =
+      opts.knots.empty() ? plan_sigmas(steps, image_rows, opts.distilled) : opts.knots;
   // Every step's timestep embedding goes up in one copy, so the loop neither allocates nor waits on
   // a host buffer it is about to drop.
   std::vector<__nv_bfloat16> time_host;

@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string_view>
+#include <vector>
 
 namespace h3::models::qwenimage {
 
@@ -28,6 +29,11 @@ struct Options : engine::Options {
   }
 
   std::filesystem::path vae = k_vae_file;
+  // An explicit sigma ladder, when the checkpoint ships one. Qwen-Image 2.1 publishes a distilled
+  // turbo build whose weights are shaped exactly like the base model's -- same 265 tensors, same
+  // 32 blocks -- so nothing in the file says which schedule it wants, and the eight-step ladder it
+  // was distilled on has to be named on the command line. Empty means the dynamic shift below.
+  std::vector<float> knots;
 };
 
 Options resolve(const engine::Options& base);

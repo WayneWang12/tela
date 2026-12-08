@@ -1,5 +1,7 @@
 #include "models/krea2/options.h"
 
+#include "models/common/schedule.h"
+
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,6 +35,15 @@ void apply_extra(Options& opts, std::string_view pair) {
     opts.distilled = read_bool(key, value);
     return;
   }
+  if (key == "knots") {
+    opts.knots = schedule::parse_knots(key, value);
+    // These families hand the ladder straight to the sampler as `sigma[0..steps]`, so a ladder
+    // that stops above zero leaves the image part-way denoised rather than finished.
+    if (opts.knots.back() != 0.f) fail(key, value, "a ladder that ends at zero");
+    // The ladder says how many steps there are; a separate count could only disagree with it.
+    opts.steps = int(opts.knots.size()) - 1;
+    return;
+  }
   throw std::runtime_error("tela krea2: --" + std::string(key) + " is not an option this family reads");
 }
 
@@ -47,9 +58,9 @@ Options resolve(const engine::Options& base) {
   if (!base.has_explicit_sampler || base.sampler_name.empty()) out.sampler_name = "euler";
   if (!base.has_explicit_text_encoder || base.text_encoder.empty()) out.text_encoder = k_text_bf16_file;
   if (!base.has_explicit_cfg && base.cfg_scale <= 0.f) out.cfg_scale = k_default_cfg;
-  if (base.steps <= 0) out.steps = k_default_steps;
   if (base.megapixels <= 0.0) out.megapixels = k_default_megapixels;
   for (const std::string& pair : base.extra) apply_extra(out, pair);
+  if (out.knots.empty() && base.steps <= 0) out.steps = k_default_steps;
   return out;
 }
 

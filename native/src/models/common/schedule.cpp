@@ -1,6 +1,7 @@
 #include "models/common/schedule.h"
 
 #include "core/check.h"
+#include "core/parse.h"
 
 #include <cmath>
 
@@ -11,6 +12,16 @@ double shift_mu(int tokens, const Shift& shift) {
   H3_CHECK(shift.max_tokens > shift.base_tokens, "schedule: the shift ramp has no width");
   const double slope = (shift.max - shift.base) / (shift.max_tokens - shift.base_tokens);
   return double(tokens) * slope + shift.base - slope * shift.base_tokens;
+}
+
+std::vector<float> parse_knots(std::string_view key, std::string_view value) {
+  std::vector<float> out;
+  for (const std::string_view piece : parse::split(value, ',')) out.push_back(parse::number<float>(key, value, piece));
+  if (out.size() < 2) parse::fail(key, value, "needs at least 2 values");
+  if (out.front() > 1.f || out.back() < 0.f) parse::fail(key, value, "every knot must be in [0, 1]");
+  for (std::size_t i = 1; i < out.size(); ++i)
+    if (!(out[i] < out[i - 1])) parse::fail(key, value, "knots must strictly decrease");
+  return out;
 }
 
 std::vector<float> flow_sigmas(int steps, double mu, double terminal) {

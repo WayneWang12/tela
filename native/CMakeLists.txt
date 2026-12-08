@@ -257,6 +257,7 @@ add_library(h3_qwenimage STATIC
   src/models/qwenimage/kernels/latent.cu
   src/models/qwenimage/kernels/modulation.cu
   src/models/qwenimage/layout.cpp
+  src/models/qwenimage/options.cpp
   src/models/qwenimage/pipeline.cpp
   src/models/qwenimage/prompt_format.cpp
   src/models/qwenimage/schedule.cpp

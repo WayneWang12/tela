@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string_view>
+#include <vector>
 
 namespace h3::models::krea2 {
 
@@ -32,6 +33,9 @@ struct Options : engine::Options {
   // count. Nothing in the checkpoint says which it is, so it is an option, defaulted to the turbo
   // weights tela resolves by default.
   bool distilled = true;
+  // An explicit sigma ladder, when the checkpoint ships one, which overrides `distilled` entirely:
+  // the numbers come out of the distillation, not out of a formula over the token count.
+  std::vector<float> knots;
 };
 
 Options resolve(const engine::Options& base);

@@ -400,6 +400,10 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
 }
 
 void validate(const engine::Options& base) {
+  // Reading the family's own options here as well as at configure time is what lets the engine
+  // tell, from the flags alone, that a request was not meant for this family -- which is how it
+  // reports the right error when no checkpoint resolved and several families could have claimed it.
+  (void)resolve(base);
   for (const lora::File& lf : base.loras)
     if (lf.apply == lora::Apply::branch)
       fail("--lora " + lf.path.filename().string() +

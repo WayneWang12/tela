@@ -39,9 +39,12 @@ void apply_extra(Options& opts, std::string_view pair) {
 }
 
 Options resolve(const engine::Options& base) {
+  // Copying the shared options over the family's own wipes what the constructor set, so every
+  // default this family owns is restored below rather than left to the member initialiser.
   Options out;
   static_cast<engine::Options&>(out) = base;
   out.extra.clear();
+  if (!base.has_explicit_sampler || base.sampler_name.empty()) out.sampler_name = "euler";
   if (!base.has_explicit_text_encoder || base.text_encoder.empty()) out.text_encoder = k_text_bf16_file;
   if (!base.has_explicit_cfg && base.cfg_scale <= 0.f) out.cfg_scale = k_default_cfg;
   if (base.steps <= 0) out.steps = k_default_steps;

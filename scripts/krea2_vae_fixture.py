@@ -1,13 +1,13 @@
-"""Dump a Wan 2.1 autoencoder decode for tests/l0/krea2_vae.cpp.
+"""Dump a Wan 2.1 autoencoder encode and decode for tests/l0/krea2_vae.cpp.
 
 Krea 2 decodes with the original Qwen-Image autoencoder, which is Wan 2.1's. The checkpoint ships
 as a single ComfyUI file; `convert_wan_vae_to_diffusers` turns it into the reference module's own
 names, and this script asserts that mapping is complete -- no missing and no unexpected keys -- so
 a drift upstream fails here rather than as a soft image.
 
-The decode runs the way the pipeline runs it: one latent frame, which is the only case tela's
-decoder implements. Per-stage activations come out too, so a mismatch localises instead of being
-bisected by hand.
+Both directions run the way the pipeline runs them: one frame, which is the only case tela
+implements. Per-stage activations come out too, so a mismatch localises instead of being bisected
+by hand.
 
   python3 scripts/krea2_vae_fixture.py --vae <qwen_image_vae.safetensors> --out <fixture.safetensors>
 """
@@ -42,6 +42,11 @@ def main() -> None:
           f"res_blocks={cfg.num_res_blocks} temperal_downsample={cfg.temperal_downsample}")
 
     gen = torch.Generator(device="cpu").manual_seed(11)
+    mult = list(cfg.dim_mult)
+    # Where each encoder stage ends in the flat `down_blocks` list: after its resample, except the
+    # last stage, which has none.
+    stage_end = [s * (cfg.num_res_blocks + 1) + cfg.num_res_blocks - (1 if s == len(mult) - 1 else 0)
+                 for s in range(len(mult))]
     # The DiT's own latent space, which is what tela's decoder takes.
     latent = torch.randn(1, cfg.z_dim, LATENT_H, LATENT_W, generator=gen)
 
@@ -64,7 +69,26 @@ def main() -> None:
         block.register_forward_hook(keep(f"dec.up.{index}"))
     model.post_quant_conv.register_forward_hook(keep("dec.post_quant"))
 
+    encoder = model.encoder
+    encoder.conv_in.register_forward_hook(keep("enc.conv_in"))
+    for index, end in enumerate(stage_end):
+        encoder.down_blocks[end].register_forward_hook(keep(f"enc.down.{index}"))
+    encoder.mid_block.register_forward_hook(keep("enc.mid"))
+    encoder.conv_out.register_forward_hook(keep("enc.head"))
+    model.quant_conv.register_forward_hook(keep("enc.quant"))
+
+    # A deterministic image with structure the convolutions can bite on, rather than pure noise:
+    # noise alone leaves the attention block averaging a flat field.
+    pixels = LATENT_H * 8
+    ys, xs = torch.meshgrid(torch.arange(pixels), torch.arange(pixels), indexing="ij")
+    ramp = ((xs // 16 + ys // 16) % 2).float()
+    rgb_in = torch.stack([ramp, 1.0 - ramp, ((xs + ys) % 251).float() / 250.0])
+    rgb_in = (rgb_in * 255.0).round().clamp(0, 255).to(torch.uint8).unsqueeze(0)
+    normalised = rgb_in.float().div(127.5).sub(1.0).unsqueeze(2)
+
     with torch.no_grad():
+        posterior = model.encode(normalised, return_dict=False)[0]
+        encoded = ((posterior.mode() - mean) / std)[:, :, 0]
         image = model.decode(scaled, return_dict=False)[0][:, :, 0]
 
     rgb = ((image.clamp(-1.0, 1.0) + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8)
@@ -72,6 +96,8 @@ def main() -> None:
     tensors = {
         "input.latent": latent.contiguous(),
         "output.rgb": rgb.contiguous(),
+        "input.rgb": rgb_in.contiguous(),
+        "output.latent": encoded.contiguous(),
     }
     for name, value in captured.items():
         # Everything the decoder passes around is `(B, C, T, H, W)` with one frame.

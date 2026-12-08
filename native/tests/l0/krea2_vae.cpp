@@ -100,8 +100,7 @@ void warm_up_cublas() {
   CUDA_CHECK(cudaFree(y));
 }
 
-void test_decode_matches_reference(const std::filesystem::path& vae,
-                                   const std::filesystem::path& fixture) {
+void test_vae_matches_reference(const std::filesystem::path& vae, const std::filesystem::path& fixture) {
   warm_up_cublas();
   const Safetensors weights_file(vae);
   const Safetensors st(fixture);
@@ -119,7 +118,8 @@ void test_decode_matches_reference(const std::filesystem::path& vae,
   // The stage widths the reference walks, which is the one thing a flat block list makes easy to
   // get wrong.
   for (int s = 0; s < cfg.stages(); ++s)
-    std::printf("  stage %d: %d -> %d\n", s, cfg.stage_in(s), cfg.stage_out(s));
+    std::printf("  stage %d: down %d -> %d, up %d -> %d\n", s, cfg.down_in(s), cfg.down_out(s), cfg.up_in(s),
+                cfg.up_out(s));
 
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
@@ -127,6 +127,57 @@ void test_decode_matches_reference(const std::filesystem::path& vae,
   Heap heap;
   const krea2::vae::Weights w = krea2::vae::load(weights_file, cfg, heap, stream);
   std::printf("  weights = %.2f MiB\n", double(krea2::vae::vram_bytes(cfg)) / double(1u << 20));
+
+  // Encode first: the reference's image in, its latent out, with every stage compared on the way.
+  {
+    const std::vector<std::int64_t>& rgb_shape = st.at("input.rgb").shape;
+    require(rgb_shape.size() == 4 && int(rgb_shape[1]) == cfg.image_channels,
+            "the fixture's image is [1, C, H, W]");
+    require(int(rgb_shape[2]) == height && int(rgb_shape[3]) == width,
+            "the fixture's image is the size its latent encodes from");
+    const std::size_t pixels = std::size_t(height) * std::size_t(width);
+
+    // The fixture keeps the image planar; `pack_image` reads it interleaved.
+    const auto* planar = reinterpret_cast<const std::uint8_t*>(st.at("input.rgb").data);
+    std::vector<std::uint8_t> interleaved(pixels * std::size_t(cfg.image_channels));
+    for (std::size_t p = 0; p < pixels; ++p)
+      for (int c = 0; c < cfg.image_channels; ++c)
+        interleaved[p * std::size_t(cfg.image_channels) + std::size_t(c)] =
+            planar[std::size_t(c) * pixels + p];
+
+    auto* rgb_in = static_cast<std::uint8_t*>(heap.alloc(interleaved.size(), 256));
+    CUDA_CHECK(cudaMemcpyAsync(rgb_in, interleaved.data(), interleaved.size(), cudaMemcpyHostToDevice,
+                               stream));
+    const std::size_t floats = std::size_t(cfg.z_dim) * std::size_t(latent_h) * std::size_t(latent_w);
+    auto* out_dev = static_cast<float*>(heap.alloc(floats * sizeof(float), 256));
+
+    const std::size_t bytes = krea2::vae::encode_scratch_bytes(cfg, height, width);
+    std::printf("  encode scratch = %.2f MiB\n", double(bytes) / double(1u << 20));
+    void* mem = heap.alloc(bytes, 256);
+
+    Oracle oracle{&st, stream, 0};
+    krea2::vae::encode(cfg, w, rgb_in, height, width, mem, bytes, out_dev, stream, compare_tap, &oracle);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(oracle.checked >= 4 + cfg.stages(),
+            "every encoder stage the fixture captured was compared, got " + std::to_string(oracle.checked));
+
+    std::vector<float> got(floats);
+    CUDA_CHECK(cudaMemcpy(got.data(), out_dev, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    const std::vector<float> want = read_floats(st, "output.latent");
+    require(want.size() == floats, "the fixture's latent is the size the image encodes to");
+
+    double num = 0.0, den = 0.0, worst = 0.0;
+    for (std::size_t i = 0; i < floats; ++i) {
+      const double d = double(got[i]) - double(want[i]);
+      num += d * d;
+      den += double(want[i]) * double(want[i]);
+      worst = std::max(worst, std::abs(d));
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    std::printf("  latent: rel_l2=%.3e worst=%.3e\n", rel, worst);
+    require(std::isfinite(rel) && rel < k_tolerance,
+            "the encoded latent matches the reference (rel_l2 " + std::to_string(rel) + ")");
+  }
 
   const std::vector<float> latent_host = read_floats(st, "input.latent");
   auto* latent_dev = static_cast<float*>(heap.alloc(latent_host.size() * sizeof(float), 256));
@@ -180,7 +231,7 @@ void test_decode_matches_reference(const std::filesystem::path& vae,
 
 int main() {
   return check::run("krea2_vae", [] {
-    test_decode_matches_reference(check::data("krea2/vae/qwen_image_vae.safetensors"),
-                                  check::data("krea2/parity/krea2_vae_fixture.safetensors"));
+    test_vae_matches_reference(check::data("krea2/vae/qwen_image_vae.safetensors"),
+                               check::data("krea2/parity/krea2_vae_fixture.safetensors"));
   });
 }

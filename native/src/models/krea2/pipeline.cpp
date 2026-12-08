@@ -147,15 +147,21 @@ struct Pipe final : engine::Pipeline {
         fail("the transformer fuses " + std::to_string(dev->cfg.text_layers) + " tapped layers and " +
              std::to_string(prompt_format::k_tap_layers.size()) + " are named");
     }
-    if (keeps_encoder) open_encoder();
+    if (keeps_encoder) open_encoder(false);
   }
 
-  void open_encoder() {
-    if (encoder != nullptr) return;
-    // Text only: this family conditions on no reference picture, so the vision tower never runs.
-    const text_encoder::OpenOptions te_opts{.allow_pin = true, .load_vision = false};
+  // The vision tower is a third of the encoder's weights and only a render with reference pictures
+  // reads it, so it is loaded when one asks for it rather than on the chance that one will. An
+  // encoder already open without it is reopened once and then kept, which is what a server wants.
+  void open_encoder(bool with_vision) {
+    if (encoder != nullptr && (!with_vision || encoder_has_vision)) return;
+    encoder.reset();
+    const text_encoder::OpenOptions te_opts{.allow_pin = true, .load_vision = with_vision};
     encoder = text_encoder::open(text_path, tokenizer_path, te_opts);
+    encoder_has_vision = with_vision;
   }
+
+  bool encoder_has_vision = false;
 
   void free_vram(cudaStream_t) override {
     encoder.reset();
@@ -172,14 +178,79 @@ struct Encoded {
   int rows = 0;
 };
 
-Encoded encode_prompt(text_encoder::Encoder& encoder, std::string_view prompt, cudaStream_t stream) {
+// One reference picture in the two sizes the two paths read it at. The text encoder's vision tower
+// gets a thumbnail and the autoencoder gets a full-size copy, which is the division the edit LoRAs
+// were trained with: coarse semantics through the encoder, detail and position through the latents.
+struct Reference {
+  std::vector<std::uint8_t> vision_rgb;
+  int vision_width = 0, vision_height = 0;
+  std::vector<std::uint8_t> latent_rgb;
+  int latent_width = 0, latent_height = 0;
+
+  Grid grid() const noexcept { return {latent_height / k_multiple, latent_width / k_multiple}; }
+};
+
+// The size the autoencoder reads a reference at. The cap is the one the LoRAs were trained under,
+// and it is a cap: a reference smaller than it is encoded at its own size rather than blown up.
+struct Size {
+  int width = 0, height = 0;
+};
+
+Size fit_latent(int width, int height, double max_megapixels) {
+  const double scale =
+      std::min(1.0, std::sqrt(max_megapixels * 1e6 / (double(width) * double(height))));
+  const auto snap = [](double value) {
+    return std::max(k_multiple, int(std::nearbyint(value / k_multiple)) * k_multiple);
+  };
+  return {snap(double(width) * scale), snap(double(height) * scale)};
+}
+
+std::vector<Reference> collect_refs(const h3_inputs& in, double max_megapixels) {
+  std::vector<h3_picture> given;
+  if (in.sheet_count > 0 && in.sheets != nullptr)
+    given.assign(in.sheets, in.sheets + in.sheet_count);
+  else if (in.sheet != nullptr && in.sheet_width > 0 && in.sheet_height > 0)
+    given.push_back({in.sheet, in.sheet_width, in.sheet_height, 0.0});
+
+  std::vector<Reference> out;
+  out.reserve(given.size());
+  for (const h3_picture& pic : given) {
+    if (pic.rgb == nullptr || pic.width <= 0 || pic.height <= 0) fail("a reference picture has no pixels");
+    Reference r{};
+    const prompt_format::Ref vl = prompt_format::fit_vision(pic.width, pic.height);
+    r.vision_width = vl.width, r.vision_height = vl.height;
+    r.vision_rgb = h3::vae::fit_sheet(pic.rgb, pic.width, pic.height, vl.width, vl.height);
+
+    const Size at = fit_latent(pic.width, pic.height, max_megapixels);
+    r.latent_width = at.width, r.latent_height = at.height;
+    r.latent_rgb = h3::vae::fit_sheet(pic.rgb, pic.width, pic.height, at.width, at.height);
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+Encoded encode_prompt(text_encoder::Encoder& encoder, std::string_view prompt,
+                      std::span<const Reference> refs, cudaStream_t stream) {
   const text_encoder::Config& te = text_encoder::config(encoder);
-  const prompt_format::Built built = prompt_format::build(text_encoder::tokenizer(encoder), prompt);
+  std::vector<prompt_format::Ref> sizes;
+  std::vector<text_encoder::Picture> pictures;
+  sizes.reserve(refs.size());
+  pictures.reserve(refs.size());
+  for (const Reference& r : refs) {
+    sizes.push_back({r.vision_width, r.vision_height});
+    pictures.push_back({r.vision_rgb.data(), r.vision_height, r.vision_width, {}});
+  }
+
+  const prompt_format::Built built =
+      prompt_format::build(text_encoder::tokenizer(encoder), te, prompt, sizes);
   // The transformer reads intermediate layers, so the encoder's own final norm never applies.
   const std::vector<__nv_bfloat16> all =
       text_encoder::encode_taps(encoder,
                                 {.ids = built.tokens.ids,
                                  .positions = built.tokens.positions,
+                                 .pictures = pictures,
+                                 .grids = built.tokens.grids,
+                                 .vision_spans = built.spans,
                                  .apply_final_norm = false},
                                 prompt_format::k_tap_layers, stream);
 
@@ -198,15 +269,16 @@ Encoded encode_prompt(text_encoder::Encoder& encoder, std::string_view prompt, c
 
 engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) {
   if (dev == nullptr) fail("render before configure");
-  open_encoder();
   // A text-to-image family: anything the request carries for a video, a soundtrack or a reference
   // picture would be silently dropped, so it is refused instead.
   if (in.guide != nullptr || in.guide_count > 0) fail("a guide video has no place in a still render");
   if (in.audio != nullptr) fail("this family renders no audio");
   if (in.frames > 1) fail("--frames " + std::to_string(in.frames) + " is more than a still image");
   if (in.request != nullptr) fail("--request is not supported yet");
-  if (in.sheet != nullptr || in.sheet_count > 0)
-    fail("this family conditions on the prompt alone; --ref is for Qwen-Image");
+  // Reference pictures are what the edit LoRAs read: which LoRA is loaded decides whether a
+  // reference means a pose, a style or an identity, so one channel serves all of them.
+  const std::vector<Reference> refs = collect_refs(in, opts.ref_megapixels);
+  open_encoder(!refs.empty());
   const Config& cfg = dev->cfg;
   const vae::Config& vcfg = dev->vae_cfg;
 
@@ -245,13 +317,16 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     fn(ctx, &ev);
   }
 
-  const Encoded text = encode_prompt(*encoder, in.prompt != nullptr ? in.prompt : "", stream);
+  const Encoded text = encode_prompt(*encoder, in.prompt != nullptr ? in.prompt : "", refs, stream);
   // The transformer needs the room the encoder's weights are sitting in.
   if (!keeps_encoder) encoder.reset();
 
   const Grid grid{out_h / (vae::k_spatial_ratio * cfg.patch_size),
                   out_w / (vae::k_spatial_ratio * cfg.patch_size)};
-  const Layout plan = Layout::plan(text.rows, grid);
+  std::vector<Grid> ref_grids;
+  ref_grids.reserve(refs.size());
+  for (const Reference& r : refs) ref_grids.push_back(r.grid());
+  const Layout plan = Layout::plan(text.rows, grid, ref_grids);
   const int image_rows = grid.tokens();
   const std::size_t image_floats = std::size_t(image_rows) * std::size_t(cfg.patch_elems());
 
@@ -301,8 +376,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   const std::vector<float> seeded = noise::normal(image_floats, in.seed, k_noise_stream);
   auto* state = static_cast<float*>(upload(seeded.data(), image_floats * sizeof(float)));
   auto* velocity = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
+  const std::size_t joint_image_rows = std::size_t(image_rows) + std::size_t(plan.ref_rows());
   auto* latents = static_cast<__nv_bfloat16*>(
-      work.alloc(image_floats * sizeof(__nv_bfloat16), 256));
+      work.alloc(joint_image_rows * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
 
   auto* joint_dev = static_cast<__nv_bfloat16*>(
       work.alloc(std::size_t(plan.rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
@@ -337,6 +413,34 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     auto* clean = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
     patch::fold(clean_planar, vcfg.z_dim, cfg.patch_size, grid.height, grid.width, clean, stream);
     latent::renoise(state, clean, image_floats, sigmas.front(), stream);
+  }
+
+  // The references are encoded once, into the rows after the target's. They never change across
+  // steps, and `narrow` writes only the target's rows, so they stay where they are put. One set of
+  // scratch sized for the largest of them serves them all.
+  if (!refs.empty()) {
+    std::size_t widest = 0, deepest = 0;
+    for (const Reference& r : refs) {
+      widest = std::max(widest, vae::encode_scratch_bytes(vcfg, r.latent_height, r.latent_width));
+      deepest = std::max(deepest, r.latent_rgb.size());
+      const Grid g = r.grid();
+      (void)g;
+    }
+    void* encode_mem = work.alloc(widest, 256);
+    auto* rgb = static_cast<std::uint8_t*>(work.alloc(deepest, 256));
+    auto* planar = static_cast<float*>(
+        work.alloc(std::size_t(plan.ref_rows()) * std::size_t(cfg.patch_elems()) * sizeof(float), 256));
+
+    auto* at = latents + std::size_t(image_rows) * std::size_t(cfg.patch_elems());
+    for (const Reference& r : refs) {
+      const Grid g = r.grid();
+      CUDA_CHECK(cudaMemcpyAsync(rgb, r.latent_rgb.data(), r.latent_rgb.size(), cudaMemcpyHostToDevice,
+                                 stream));
+      vae::encode(vcfg, dev->vae_weights, rgb, r.latent_height, r.latent_width, encode_mem, widest,
+                  planar, stream);
+      patch::fold(planar, vcfg.z_dim, cfg.patch_size, g.height, g.width, at, stream);
+      at += std::size_t(g.tokens()) * std::size_t(cfg.patch_elems());
+    }
   }
 
   // Every step's timestep embedding goes up in one copy, so the loop neither allocates nor waits on
@@ -386,7 +490,7 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
 
     nn::Ctx pc = nn::Ctx::over(pack_mem, pack_bytes, stream);
     pack(pc, cfg, dev->weights, plan, {text_kept, text.rows, cfg.hidden},
-         {latents, image_rows, cfg.patch_elems()}, {joint_dev, plan.rows(), cfg.hidden});
+         {latents, int(joint_image_rows), cfg.patch_elems()}, {joint_dev, plan.rows(), cfg.hidden});
     nn::Ctx c = nn::Ctx::over(step_mem, step_bytes, stream);
     forward(c, cfg, dev->weights, plan, time_dev, zero_dev, {joint_dev, plan.rows(), cfg.hidden}, rope_dev,
             {out_dev, image_rows, cfg.patch_elems()});

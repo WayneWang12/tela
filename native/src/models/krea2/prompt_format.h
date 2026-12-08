@@ -1,9 +1,13 @@
 #pragma once
 
+#include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/qwen3vl_tokens.h"
 
 #include <array>
+#include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace h3::krea2::prompt_format {
 
@@ -35,8 +39,20 @@ inline constexpr int k_max_rows = 512;
 // Qwen3-VL-4B.
 inline constexpr std::array<int, 12> k_tap_layers = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
 
+// A reference picture's pixel size as the text encoder sees it, which is what decides its vision
+// grid. The encoder reads a coarse copy -- the detail reaches the transformer through the
+// autoencoder instead -- so this is a much smaller picture than the one that gets encoded.
+struct Ref {
+  int width = 0, height = 0;
+};
+
+// The coarse size the text encoder reads a reference at: aspect held, area capped, never upscaled.
+Ref fit_vision(int width, int height);
+
 struct Built {
   text_encoder::Tokens tokens;
+  // Each reference picture's `[begin, end)` rows, which is what `TokenBatch::vision_spans` wants.
+  std::vector<std::pair<int, int>> spans;
   // The system turn, which the encoder runs but the transformer never sees.
   int drop_rows = 0;
 
@@ -44,7 +60,10 @@ struct Built {
 };
 
 // `max_rows` is the reference's `max_sequence_length`. A prompt longer than fits is truncated the
-// same way the reference's tokenizer truncates it, so the suffix still lands.
-Built build(const text_encoder::Tokenizer& tok, std::string_view prompt, int max_rows = k_max_rows);
+// same way the reference's tokenizer truncates it, so the suffix still lands. Each reference picture
+// contributes a `Picture N:` label and its vision block, ahead of the prompt, which is where the
+// edit LoRAs were trained to find them.
+Built build(const text_encoder::Tokenizer& tok, const text_encoder::Config& cfg, std::string_view prompt,
+            std::span<const Ref> refs = {}, int max_rows = k_max_rows);
 
 }

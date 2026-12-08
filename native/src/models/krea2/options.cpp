@@ -14,6 +14,19 @@ namespace {
                            wanted);
 }
 
+double read_number(std::string_view key, std::string_view value) {
+  try {
+    std::size_t used = 0;
+    const double v = std::stod(std::string(value), &used);
+    if (used != value.size()) fail(key, value, "a number");
+    return v;
+  } catch (const std::invalid_argument&) {
+    fail(key, value, "a number");
+  } catch (const std::out_of_range&) {
+    fail(key, value, "a number this large");
+  }
+}
+
 bool read_bool(std::string_view key, std::string_view value) {
   if (value == "on" || value == "true" || value == "1") return true;
   if (value == "off" || value == "false" || value == "0") return false;
@@ -33,6 +46,12 @@ void apply_extra(Options& opts, std::string_view pair) {
   }
   if (key == "distilled") {
     opts.distilled = read_bool(key, value);
+    return;
+  }
+  if (key == "ref-megapixels") {
+    const double mp = read_number(key, value);
+    if (!(mp > 0.0 && mp <= 16.0)) fail(key, value, "a megapixel count in (0, 16]");
+    opts.ref_megapixels = mp;
     return;
   }
   if (key == "knots") {

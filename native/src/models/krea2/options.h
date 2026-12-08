@@ -18,6 +18,10 @@ inline constexpr std::string_view k_vae_file = "qwen_image_vae.safetensors";
 // The turbo checkpoint's own defaults: a megapixel, eight steps, and no guidance -- it is
 // distilled, so the reference sets `guidance_scale` to zero and runs one pass per step.
 inline constexpr double k_default_megapixels = 1.0;
+// The area a reference picture is encoded at. The edit LoRAs were trained with references capped
+// here, so this is what reproduces their results -- but a reference only lines up with the target
+// spatially when their latent grids agree, so raising it is sometimes the point.
+inline constexpr double k_default_ref_megapixels = 1.0;
 inline constexpr int k_default_steps = 8;
 inline constexpr float k_default_cfg = 1.0f;
 
@@ -36,6 +40,8 @@ struct Options : engine::Options {
   // An explicit sigma ladder, when the checkpoint ships one, which overrides `distilled` entirely:
   // the numbers come out of the distillation, not out of a formula over the token count.
   std::vector<float> knots;
+  // How large a reference picture is encoded. See `k_default_ref_megapixels` for why it moves.
+  double ref_megapixels = k_default_ref_megapixels;
 };
 
 Options resolve(const engine::Options& base);

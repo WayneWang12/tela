@@ -11,6 +11,7 @@
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
+#include "models/h3/step_head.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -34,15 +35,6 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 
 struct DitGraphCache;
 namespace hessian { class Capture; struct LayerSpec; }
-
-enum class Sampler : std::uint8_t {
-  lcm,
-  euler,
-  piflow,
-};
-inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
-    {"lcm", Sampler::lcm}, {"euler", Sampler::euler}, {"piflow", Sampler::piflow}};
-int noise_count(Sampler sampler, int steps);
 
 struct Request {
   layout::Layout layout;
@@ -73,6 +65,7 @@ struct Request {
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
   bool force_row_mod = false, force_video_head_t = false;
+  std::vector<layout::Layout> extra_layouts;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
@@ -88,6 +81,24 @@ struct Result {
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
+};
+
+enum class RingMode : std::uint8_t { none, block, linear_2slot };
+
+struct H3Mode {
+  int qkv_chunk = 0;
+  int head_groups = 1;
+  bool stream_branch = false;
+  bool skip_reuse = false;
+  RingMode ring_mode = RingMode::block;
+};
+
+struct BlockSpan {
+  std::size_t header_bytes = 0;
+  std::array<std::size_t, 4> linear_offset{};
+  std::array<std::size_t, 4> linear_bytes{};
+  std::array<std::size_t, 4> branch_offset{};
+  std::array<std::size_t, 4> branch_bytes{};
 };
 
 struct Block {
@@ -117,16 +128,15 @@ struct Weights {
   const __nv_bfloat16 *head_norm = nullptr, *head_adaln = nullptr;
   const float* head_adaln_bias = nullptr;
   bool has_audio = true;
-  int pdd_steps = 1;
-  std::vector<float> pdd_sigmas;
-  const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
-  const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
-  __nv_bfloat16* video_head_dyn = nullptr;
-  float* video_head_dyn_bias = nullptr;
+  StepHead head;
   std::vector<lora::Factors> branch_factors;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
+  std::array<BlockSpan, block_count> block_span{};
+  std::array<std::size_t, block_count> branch_block_offset{};
+  std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
+  std::size_t branch_non_block_bytes = 0;
 };
 
 struct Latents {
@@ -144,7 +154,7 @@ struct Buffers {
   double* positions = nullptr;
   float* curve_t = nullptr;
 
-  float *x = nullptr, *x_in = nullptr, *denoised = nullptr;
+  float *x = nullptr, *x_in = nullptr, *denoised = nullptr, *res_prev = nullptr, *res_prev2 = nullptr;
   __nv_bfloat16* text = nullptr;
   __nv_bfloat16* rope = nullptr;
   float* curve = nullptr;
@@ -161,14 +171,21 @@ struct Buffers {
   float *video_rows = nullptr, *audio_rows = nullptr;
   __nv_bfloat16 *attn = nullptr, *y = nullptr;
   float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
+  HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
+  void *refiner_stage = nullptr, *block_hdr_stage = nullptr;
+  std::size_t refiner_stage_bytes = 0;
   std::size_t attn_scratch_bytes = 0;
   std::size_t out_scratch_bytes = 0;
   std::size_t mlp_scratch_bytes = 0;
   std::size_t attn_ws_bytes = 0;
   int swiglu_chunk = mlp_rows;
   int qkv_chunk = 0;
+  int head_groups = 1;
+  RingMode ring_mode = RingMode::none;
+  bool branch_streamed = false;
+  bool skip_reuse = false;
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
@@ -201,6 +218,8 @@ struct Model {
   Weights weights;
   std::size_t vram_budget = 0;
   int resident_blocks = block_count;
+  int branch_resident_blocks = block_count;
+  std::vector<lora::Factors> branch_rebase_buf;
   Progress* progress = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
@@ -229,17 +248,6 @@ struct W4A4LoadOptions {
   CalibrateProgress on_calibrate;
 };
 
-struct PddConfig {
-  int steps = 1;
-  std::vector<float> sigmas;
-};
-struct PddSpan {
-  int start = 0;
-  int stop = 1;
-};
-PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0);
-PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
 bool has_nvfp4_blocks(const Safetensors& file);
@@ -256,7 +264,17 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
                                  const std::filesystem::path& out_path, cudaStream_t stream,
                                  const W4A4LoadOptions& opts = {});
 
+void clear_branches(Model& model, bool release_va = false) noexcept;
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
+
+struct FitEstimate {
+  bool fits = true;
+  std::size_t peak_bytes = 0;
+};
+
+FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
+                         std::size_t floats, int steps, const plan::Settings& attention,
+                         bool has_cfg = false, bool has_dwd = false);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);
@@ -274,6 +292,8 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
 
+linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uintptr_t new_base);
+Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
 Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
@@ -289,8 +309,8 @@ void mask_input(const Request& request, const Latents& latents, int step, const 
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
 void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream);
 
-void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
-              cudaStream_t stream);
+void step_sampler(const Request& request, const Latents& latents, int step, const float* denoised, const float* prev,
+                  const float* prev2, float* x, cudaStream_t stream);
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 

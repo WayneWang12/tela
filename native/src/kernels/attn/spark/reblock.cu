@@ -22,10 +22,9 @@ using Key = unsigned long long;
 
 constexpr int leaf = tile;
 constexpr int landmarks = 32;
-constexpr int fanout = 16;
+constexpr int fanout = spark_fanout;
 constexpr int directions = fanout - 1;
 constexpr int max_node_rows = 4096;
-constexpr int max_node_rows_unsupervised = 8192;
 constexpr int route_smem_max_tokens = 90000;
 constexpr int big_level_threads = 1024, small_level_threads = 256, tiny_level_threads = 128;
 constexpr int root_threads = 1024;
@@ -427,9 +426,11 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
-  float acc[16] = {};
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = 0.f;
   for (int first = 0; first < count; first += 32) {
-    float part[16] = {};
     if (first + warp < count) {
       float x[4];
       if constexpr (from_samples) {
@@ -440,22 +441,32 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
-    for (int r = 0; r < min(32, count - first); ++r) {
-      const float xi = batch[r * head_dim + i];
-#pragma unroll
-      for (int quarter = 0; quarter < 4; ++quarter) {
+    const int n_rows = min(32, count - first);
+    for (int quarter = 0; quarter < 4; ++quarter) {
+      float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+      for (int r = 0; r < n_rows; ++r) {
+        const float xi = batch[r * head_dim + i];
         const float4 xj = *reinterpret_cast<const float4*>(&batch[r * head_dim + quarter * 32 + group * 4]);
-        part[quarter * 4 + 0] = fmaf(xi, xj.x, part[quarter * 4 + 0]);
-        part[quarter * 4 + 1] = fmaf(xi, xj.y, part[quarter * 4 + 1]);
-        part[quarter * 4 + 2] = fmaf(xi, xj.z, part[quarter * 4 + 2]);
-        part[quarter * 4 + 3] = fmaf(xi, xj.w, part[quarter * 4 + 3]);
+        p0 = fmaf(xi, xj.x, p0);
+        p1 = fmaf(xi, xj.y, p1);
+        p2 = fmaf(xi, xj.z, p2);
+        p3 = fmaf(xi, xj.w, p3);
       }
+      float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+      dst[0] += p0;
+      dst[1] += p1;
+      dst[2] += p2;
+      dst[3] += p3;
     }
-    for (int e = 0; e < 16; ++e) acc[e] += part[e];
     __syncthreads();
   }
-  for (int quarter = 0; quarter < 4; ++quarter)
-    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = __fdiv_rn(acc[quarter * 4 + e], float(count));
+  const float inv_count = 1.f / float(count);
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) dst[e] *= inv_count;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
@@ -752,7 +763,7 @@ struct LevelLayout {
   int rec_warps;
   bool direct_wanted;
 };
-__host__ __device__ inline LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
+__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
   std::size_t padded = 1;
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
@@ -786,6 +797,12 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
   l.total = l.forced + (has_teacher ? rows : 0);
   return l;
 }
+
+static_assert(spark_max_node_rows % leaf == 0, "a node holds whole leaves");
+static_assert(level_layout(spark_max_node_rows, fanout, false).total <= spark_smem_ceiling,
+              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling");
+static_assert(level_layout(max_node_rows, fanout, true).total <= spark_smem_ceiling,
+              "max_node_rows overflows the per-block shared-memory opt-in ceiling");
 
 template <int Threads>
 __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1) level_kernel(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher,
@@ -978,7 +995,7 @@ void check_call(const Source& src, const Domain& domain) {
 void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
                   int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
   const int rows = shape.max_leaves * leaf;
-  const int limit = teacher ? max_node_rows : max_node_rows_unsupervised;
+  const int limit = teacher ? max_node_rows : spark_max_node_rows;
   if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
   const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr).total;
   const dim3 grid(1u << (4 * level), g_heads);

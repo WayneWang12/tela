@@ -1,19 +1,59 @@
 #pragma once
 
 #include "core/cuda_raii.h"
+#include "core/os.h"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <stdexcept>
+#include <string>
 #include <memory>
 #include <utility>
 #include <vector>
 
 namespace h3 {
 
-namespace os { class MappedFile; }
 class PinnedUploader;
+
+struct PinBudget {
+  std::size_t span_bytes = 0, headroom_bytes = 0, pinned_bytes = 0, pin_limit_bytes = 0;
+  os::HostMemInfo mem{};
+  os::HostRangeResidency residency{};
+  bool is_reserved = false;
+};
+
+enum class PinPlan : std::uint8_t { ok, trim_ws, low_host_ram, pin_limit };
+PinPlan check_pin_budget(const PinBudget& b) noexcept;
+PinPlan reserve_pin_budget(std::atomic<std::size_t>& total_pinned, PinBudget b) noexcept;
+void release_pin_budget(std::atomic<std::size_t>& total_pinned, std::size_t span_bytes) noexcept;
+
+struct RingWindow {
+  int count = 0;
+  int slots = 0;
+  int issued = 0;
+  int released = 0;
+
+  int slot_of(int piece) const noexcept { return piece % slots; }
+  bool can_issue() const noexcept { return issued < count && issued < released + slots; }
+  int next_issue() noexcept { return issued++; }
+  void check_acquire_range(int piece) const {
+    if (piece < 0 || piece >= count)
+      throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
+  }
+  void check_acquired(int piece) const {
+    if (piece >= issued)
+      throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
+                             std::to_string(piece - slots) + " to be released");
+  }
+  void check_release(int piece) const {
+    if (piece != released)
+      throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released));
+  }
+};
 
 struct Copy {
   const std::byte* host = nullptr;
@@ -129,26 +169,52 @@ class Ring {
     int piece_ = -1;
   };
 
+  class DualGuard {
+   public:
+    DualGuard() = default;
+    DualGuard(DualGuard&& o) noexcept
+        : first(std::exchange(o.first, nullptr)), second(std::exchange(o.second, nullptr)),
+          g1_(std::move(o.g1_)), g0_(std::move(o.g0_)) {}
+    DualGuard& operator=(DualGuard&& o) noexcept {
+      if (this != &o) {
+        g0_ = std::move(o.g0_);
+        g1_ = std::move(o.g1_);
+        first = std::exchange(o.first, nullptr);
+        second = std::exchange(o.second, nullptr);
+      }
+      return *this;
+    }
+    void release() { first = second = nullptr; g0_.release(); g1_.release(); }
+    const std::byte *first = nullptr, *second = nullptr;
+   private:
+    friend class Ring;
+    DualGuard(Guard a, Guard b) noexcept : first(a.ptr), second(b.ptr), g1_(std::move(b)), g0_(std::move(a)) {}
+    Guard g1_, g0_;
+  };
+
   Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
-  const std::byte* slot(int piece) const { return device_ + std::size_t(piece % slots_) * pieces_.slot_bytes; }
+  const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_.slot_bytes; }
   void prefetch() { issue(); }
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
+  [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
+    Guard g0 = lease(p0);
+    return DualGuard(std::move(g0), lease(p1));
+  }
   void release(int piece);
   void release_nothrow(int piece) noexcept;
 
  private:
   const Pieces& pieces_;
   PinnedUploader* uploader_;
-  int slots_;
+  RingWindow window_;
   std::byte* device_;
   cudaStream_t compute_;
   std::vector<gpu::Event> copied_, freed_;
   gpu::Stream copy_;
-  int issued_ = 0, released_ = 0;
   std::exception_ptr issue_error_;
   void issue();
 

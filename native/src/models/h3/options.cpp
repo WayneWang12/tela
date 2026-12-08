@@ -39,6 +39,8 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
+  std::size_t extra_seen = 0;
+  std::size_t auto_preset_extra_count = 0;
 };
 
 int parse_nonneg_int(std::string_view key, std::string_view value) {
@@ -51,16 +53,11 @@ int parse_nonneg_int(std::string_view key, std::string_view value) {
 
 void apply_sampler(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   const std::string low = ascii_lower(value);
-  for (const auto& [name, val] : sampler_names) {
-    if (low == name) {
-      if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
-      options.pack.sampler = val;
-      options.sampler_name = low;
-      options.has_explicit_sampler = true;
-      return;
-    }
-  }
-  fail(key, value, "must be one of lcm euler piflow");
+  const Sampler val = named(key, value, sampler_names, low);
+  if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
+  options.pack.sampler = val;
+  options.sampler_name = low;
+  options.has_explicit_sampler = true;
 }
 
 void apply_text_quant(Options& options, std::string_view raw_value, std::string_view type) {
@@ -105,7 +102,7 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int4", vae::DecodePrecision::int4},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    options.video_vae_decode = k_vae_int8_file;
+    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {
@@ -210,6 +207,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_video_vae = true;
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
+    options.has_explicit_video_vae_decode = true;
     if (options.vae_decode_precision == vae::DecodePrecision::int4)
       options.vae_decode_precision = vae::DecodePrecision::int8;
   } else if (key == "image-vae") {
@@ -244,7 +242,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_audio_mode = true;
   } else if (key == "knots") {
     options.pack.knots = schedule::parse_knots(key, value);
-    options.steps = 0, state.has_knots = true, options.has_explicit_knots = true;
+    options.steps = 0, state.has_knots = true;
+    if (state.extra_seen >= state.auto_preset_extra_count) options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
@@ -277,8 +276,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       for (const std::string_view tok : split(low, ' ')) {
         const std::string_view t = trim(tok);
         if (t.empty()) continue;
+        if (t == "none" || t == "off" || t == "-" || t == "x") {
+          options.pack.pins.push_back(-1);
+          continue;
+        }
         const int p = number<int>(key, value, t);
-        if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
+        if (p < 0) fail(key, value, "pin frame indices must be 0 or more, or none to leave that reference unpinned");
         options.pack.pins.push_back(p);
       }
     }
@@ -322,8 +325,14 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
   const auto [norm, value, _] = split_pair(pair);
 
   if (norm == "reset") {
-    if (value.empty() || value == "on" || value == "1" || value == "true") options = Options{}, state = {};
-    else fail(norm, value, "on");
+    if (value.empty() || value == "on" || value == "1" || value == "true") {
+      const std::size_t keep_auto = state.auto_preset_extra_count;
+      options = Options{};
+      state = {};
+      state.auto_preset_extra_count = keep_auto;
+    } else {
+      fail(norm, value, "on");
+    }
     return;
   }
   if (norm == "preset") {
@@ -338,16 +347,23 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     state.has_knots = saved_has_knots;
     return;
   }
-  if (apply_h3_only_option(options, norm, value, state)) return;
+  if (apply_h3_only_option(options, norm, value, state)) {
+    ++state.extra_seen;
+    return;
+  }
 
   const std::filesystem::path prev_ckpt = options.checkpoint;
   const std::size_t extra_before = options.extra.size();
   if (engine::apply_option(options, norm, value, state.has_loras)) {
     for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
-    const bool pushed_extra = options.extra.size() > extra_before;
+    const std::size_t added_extra = options.extra.size() - extra_before;
+    const bool pushed_extra = added_extra > 0;
+    state.extra_seen += added_extra;
     options.extra.resize(extra_before);
-    if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots)
+    if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
+      if (options.steps == 0) options.has_explicit_knots = false;
+    }
     else if (norm == "quant" && !pushed_extra && ascii_lower(value).starts_with("text="))
       apply_text_quant(options, value, options.text_quant);
     else if (norm == "sampler")
@@ -368,7 +384,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
-  std::vector<fs::path> nvfp4, w4a4, others;
+  std::vector<fs::path> int8, nvfp4, int4, others;
   std::set<std::string> seen;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
@@ -387,17 +403,20 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
       if (!name.ends_with(".safetensors")) continue;
       if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
       if (!seen.insert(fname).second) continue;
-      if (name.find("nvfp4") != std::string::npos) {
+      if (name.find("int8") != std::string::npos) {
+        int8.push_back(p);
+      } else if (name.find("nvfp4") != std::string::npos) {
         if (prefer_nvfp4) nvfp4.push_back(p);
       } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
-        w4a4.push_back(p);
+        int4.push_back(p);
       } else {
         others.push_back(p);
       }
     }
   }
+  if (!int8.empty()) return int8.front();
   if (!nvfp4.empty()) return nvfp4.front();
-  if (!w4a4.empty()) return w4a4.front();
+  if (!int4.empty()) return int4.front();
   if (!others.empty()) return others.front();
   return {};
 }
@@ -473,21 +492,30 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
 
 Options parse(const engine::Options& common) {
   Options opts;
-  static_cast<engine::Options&>(opts) = common;
-  opts.extra.clear();
-  if (!common.has_explicit_text_encoder) opts.text_encoder = k_text_int8_file;
-  if (!common.has_explicit_sampler) opts.sampler_name = "lcm";
-  if (common.has_explicit_megapixels) opts.pack.megapixels = common.megapixels;
-  if (common.has_explicit_text_quant || !common.text_quant.empty())
-    apply_text_quant(opts, "text=" + common.text_quant, ascii_lower(common.text_quant));
-
   ParseState state;
-  for (const std::string& raw : common.extra) apply_h3_extra(opts, raw, state);
-  if (common.has_explicit_sampler) apply_sampler(opts, "sampler", common.sampler_name, state);
-  if (common.steps > 0) {
-    opts.pack.knots.clear();
-    opts.has_explicit_knots = true;
+  state.auto_preset_extra_count = common.auto_preset_extra_count;
+  bool saved_has_knots = false;
+  for (const engine::OptionEvent& ev : common.history) {
+    if (ev.kind == engine::OptionEvent::Kind::call_break) {
+      state.has_loras = false;
+      state.has_knots = false;
+      state.has_refmods = false;
+    } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {
+      saved_has_knots = state.has_knots;
+    } else if (ev.kind == engine::OptionEvent::Kind::preset_end) {
+      state.has_knots = saved_has_knots;
+    } else {
+      apply_h3_pair(opts, ev.text, state);
+    }
   }
+  opts.has_reset = common.has_reset;
+  opts.auto_preset_lora_count = common.auto_preset_lora_count;
+  opts.auto_preset_extra_count = common.auto_preset_extra_count;
+  if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
+  if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
+  if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
+  if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
+  if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   return opts;
 }
 
@@ -497,19 +525,31 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   return options;
 }
 
-void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
+const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio) {
+  options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
-  if (pdd_steps <= 1) return;
-  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty()) {
-    options.pack.knots.assign(pdd_sigmas.begin(), pdd_sigmas.end());
-    if (!options.has_explicit_sampler) {
-      options.pack.sampler = Sampler::euler;
-      options.sampler_name = "euler";
-    }
+  if (head.kind == HeadKind::plain) return nullptr;
+  if (!options.has_explicit_sampler) {
+    options.pack.sampler = Sampler::euler;
+    options.sampler_name = "euler";
   }
   if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
-  if (!options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
-  if (!options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
+
+  if (head.kind == HeadKind::horizon_basis) {
+    if (options.pack.knots.empty() || (!options.has_explicit_knots && options.steps == 0)) {
+      const int n = options.steps > 0 ? options.steps : head.default_steps;
+      options.pack.knots = shifted_schedule(n, options.pack.shift_video, 1.f, head.default_final_step_scale);
+      return "anyflow2";
+    }
+    return nullptr;
+  }
+
+  const char* src = nullptr;
+  if (!options.has_explicit_knots && options.steps == 0 && !head.pdd_sigmas.empty()) {
+    options.pack.knots.assign(head.pdd_sigmas.begin(), head.pdd_sigmas.end());
+    src = "pdd";
+  }
+  if (!has_audio && !options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
     auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : std::filesystem::path{});
     if (!options.has_explicit_models && !options.models.empty()) {
       std::error_code ec;
@@ -521,8 +561,8 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
     }
     options.image_vae = find_default_image_vae(roots);
   }
-  options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
+  return src;
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {

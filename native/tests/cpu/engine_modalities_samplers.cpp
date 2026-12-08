@@ -111,8 +111,7 @@ int main() {
 
       in.frames = 124;
       const engine::Geometry g124 = engine::geometry(in, s);
-      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0, 0,
-                                                         g124.height / 16, g124.width / 16);
+      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0);
       check::require(wp.is_windowed(), "T2V 124f with 73f window must be windowed");
       const engine::WindowPackContext wctx = engine::pack_windows(e, in, s, wp, false);
       check::require(wctx.windows.size() == wp.windows.size() && wctx.windows[0].cond_video.empty(),
@@ -210,13 +209,13 @@ int main() {
     }
 
     {
-      const auto s2 = engine::piflow_sigmas(2, 12.f);
+      const auto s2 = model::shifted_schedule(2, 12.f);
       check::require(s2.size() == 3, "2-step pi-Flow needs 3 sigmas");
       check::require(s2[0] == 1.f, "2-step pi-H3 1.5 sigma[0] must be 1.0");
       check::require(std::abs(s2[1] - float(6.0 / 7.0)) < 1e-6f, "2-step pi-H3 1.5 sigma[1] mismatch");
       check::require(s2[2] == 0.f, "2-step sigma[2] must be 0");
 
-      const auto s4 = engine::piflow_sigmas(4, 12.f);
+      const auto s4 = model::shifted_schedule(4, 12.f);
       check::require(s4.size() == 5 && s4[4] == 0.f, "4-step pi-Flow needs 5 sigmas ending in 0");
       for (std::size_t i = 1; i < s4.size(); ++i)
         check::require(s4[i] < s4[i - 1], "4-step pi-Flow sigmas must strictly decrease");
@@ -225,14 +224,37 @@ int main() {
       check::require(std::abs(s4[2] - 0.9f) < 1e-6f, "4-step pi-H3 1.5 sigma[2] mismatch");
       check::require(std::abs(s4[3] - float(2.0 / 3.0)) < 1e-6f, "4-step pi-H3 1.5 sigma[3] mismatch");
 
-      const auto s4_custom = engine::piflow_sigmas(4, 12.f, 0.96f, 0.6f);
+      const auto s4_custom = model::shifted_schedule(4, 12.f, 0.96f, 0.6f);
       check::require(s4_custom.size() == 5 && s4_custom[4] == 0.f, "custom pi-Flow needs 5 sigmas");
       check::require(std::abs(s4_custom[0] - (12.f * 0.96f / (1.f + 11.f * 0.96f))) < 1e-6f,
                      "custom pi-Flow max_raw_t override mismatch");
 
-      check::require(model::noise_count(model::Sampler::lcm, 6) == 5, "LCM noise count");
-      check::require(model::noise_count(model::Sampler::euler, 20) == 0, "Euler noise count must be 0");
-      check::require(model::noise_count(model::Sampler::piflow, 4) == 0, "piFlow noise count must be 0");
+      const std::vector<float> s6_zero{1.f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.f};
+      const std::vector<float> s1_nonzero{1.f, 0.5f};
+      check::require(model::noise_count(model::Sampler::lcm, s6_zero) == 5, "LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s6_zero) == 0, "Euler noise count must be 0");
+      check::require(model::noise_count(model::Sampler::piflow, s4) == 0, "piFlow noise count must be 0");
+      check::require(model::noise_count(model::Sampler::lcm, s1_nonzero) == 1, "1-step nonzero terminal LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s1_nonzero) == 0, "1-step nonzero terminal Euler noise count");
+
+      {
+        h3_inputs pin{};
+        pin.prompt = "minimal test";
+        pin.frames = 1;
+        pin.width = 256;
+        pin.height = 256;
+        engine::Encoded pe;
+        pe.prompt = make_prompt(8);
+        for (const auto& [name, smp] : model::sampler_names) {
+          engine::PackSettings ps;
+          ps.knots = s1_nonzero;
+          ps.sampler = smp;
+          const model::Request pr = engine::pack(pe, pin, ps);
+          const std::size_t want = model::needs_step_noise(smp) ? 1 : 0;
+          check::require(pr.step_noise_video.size() == want && pr.step_noise_audio.size() == want,
+                         std::string("pack 1-step nonzero terminal noise count mismatch for ") + std::string(name));
+        }
+      }
 
       check::require(model::SolH3DWDHead::output_frames(1) == 1 &&
                          model::SolH3DWDHead::output_frames(2) == 5 &&
@@ -275,7 +297,8 @@ int main() {
       fs::remove(jpg);
       std::printf("media::write_image PNG (bit-exact lossless) + JPG ok\n");
     } catch (const std::exception& e) {
-      if (std::string(e.what()).find("ffmpeg") == std::string::npos) throw;
+      const std::string msg(e.what());
+      if (msg.find("ffmpeg") == std::string::npos && msg.find("ffprobe") == std::string::npos) throw;
       std::printf("media::write_image skipped (%s)\n", e.what());
     }
   });

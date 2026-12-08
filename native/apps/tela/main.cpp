@@ -12,13 +12,14 @@ namespace h3::cli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
+      "usage: tela render [--ref <path>[:<size>][:w<spec>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
       "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
-      "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
-      "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
-      "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
-      "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,f1,...>] [--keyframe-until <0..1>]\n"
+      "                   [--sampler <lcm|euler|piflow|res_multistep|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
+      "                   [--audio forced|generate|none|<path>]\n"
+      "                   [--lora none|file[:s[:fold|branch|ref]]]\n"
+      "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
+      "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <path>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix]\n"
       "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"

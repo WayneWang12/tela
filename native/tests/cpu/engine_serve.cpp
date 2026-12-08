@@ -324,12 +324,15 @@ void test_openai_router() {
     const cli::HttpResponse res_mp = router.dispatch(
         make_req("POST", "/v1/images/edits", mp_body, "multipart/form-data; boundary=" + b));
     check::require(res_mp.status == 200, "images/edits multipart 200");
-    check::require(last_job.refs.size() == 1 && !fs::exists(last_job.refs[0]),
-                   "images/edits multipart uploads image and cleans up");
-    const bool has_mask = std::any_of(last_job.options.begin(), last_job.options.end(),
-                                      [](const std::string& o) { return o.starts_with("ref_mask="); });
+    std::string mp_canvas, mp_mask;
+    for (const std::string& o : last_job.options) {
+      if (o.starts_with("canvas=")) mp_canvas = o.substr(7);
+      if (o.starts_with("mask=")) mp_mask = o.substr(5);
+    }
     const bool has_mp_gl = std::find(last_job.options.begin(), last_job.options.end(), "gpu_limit=55") != last_job.options.end();
-    check::require(has_mask && has_mp_gl, "images/edits multipart forwards mask and gpu_limit");
+    check::require(last_job.refs.empty() && !mp_canvas.empty() && !mp_mask.empty() &&
+                       !fs::exists(mp_canvas) && !fs::exists(mp_mask) && has_mp_gl,
+                   "images/edits multipart wires image+mask to inpaint canvas+mask, cleans up temps, and forwards gpu_limit");
 
     const std::string mp_bad_gl =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n" +
@@ -400,66 +403,57 @@ void test_openai_router() {
     check::require(del.status == 200 && nlohmann::json::parse(del.body)["deleted"] == true && !fs::exists(mp4_on_disk),
                    "DELETE /v1/videos/{id} removes job and deletes temp MP4");
 
-    const cli::HttpResponse mv_json = router.dispatch(make_req(
-        "POST", "/v1/videos",
-        R"({"prompt":"Blend <Picture 1>, <Video 1>, and <Video 2>","refs":["v1.mp4","v2.mp4:0.5mp","sheet.png"],"frames":22})"));
-    check::require(mv_json.status == 202, "POST /v1/videos JSON multi-video accepted");
-    const std::string mv_jid = nlohmann::json::parse(mv_json.body)["id"].get<std::string>();
-    for (int i = 0; i < 200; ++i) {
-      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mv_jid)).body)["status"] == "completed")
-        break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    check::require(last_job.refs.size() == 3 && last_job.refs[0] == "v1.mp4" &&
-                       last_job.refs[1] == "v2.mp4:0.5mp" && last_job.refs[2] == "sheet.png",
+    auto run_video = [&](const std::string& body, const std::string& ct, const char* label) {
+      const cli::HttpResponse res = router.dispatch(make_req("POST", "/v1/videos", body, ct));
+      check::require(res.status == 202, label);
+      const std::string id = nlohmann::json::parse(res.body)["id"].get<std::string>();
+      for (int i = 0; i < 200; ++i) {
+        if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + id)).body)["status"] == "completed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      (void)router.dispatch(make_req("DELETE", "/v1/videos/" + id));
+    };
+
+    run_video(R"({"prompt":"Blend <Picture 1>, <Video 1>, and <Video 2>","refs":["v1.mp4","v2.mp4:0.5mp","sheet.png"],"frames":22})",
+              "application/json", "POST /v1/videos JSON multi-video accepted");
+    check::require(last_job.refs == std::vector<std::string>{"v1.mp4", "v2.mp4:0.5mp", "sheet.png"},
                    "JSON /v1/videos forwards multiple video refs with per-video :mp suffix");
-    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mv_jid));
 
     const std::string mv_b = "----TelaMvBoundary";
-    const std::string mv_mp =
-        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmerge videos\r\n" +
-        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n" +
-        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"video\"; filename=\"a.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" +
-        fake_mp4 + "\r\n" +
-        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"ref[]\"; filename=\"b.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" +
-        fake_mp4 + "\r\n" +
-        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"s.png\"\r\nContent-Type: image/png\r\n\r\n" +
-        fake_png + "\r\n--" + mv_b + "--\r\n";
-    const cli::HttpResponse mv_mp_res = router.dispatch(
-        make_req("POST", "/v1/videos", mv_mp, "multipart/form-data; boundary=" + mv_b));
-    check::require(mv_mp_res.status == 202, "POST /v1/videos multipart multi-video accepted");
-    const std::string mv_mp_id = nlohmann::json::parse(mv_mp_res.body)["id"].get<std::string>();
-    for (int i = 0; i < 200; ++i) {
-      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mv_mp_id)).body)["status"] == "completed")
-        break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    check::require(last_job.refs.size() == 3 &&
-                       fs::path(last_job.refs[0]).extension() == ".mp4" &&
-                       fs::path(last_job.refs[1]).extension() == ".mp4" &&
-                       fs::path(last_job.refs[2]).extension() == ".png",
+    run_video("--" + mv_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmerge videos\r\n"
+              "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n"
+              "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"video\"; filename=\"a.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" + fake_mp4 + "\r\n"
+              "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"ref[]\"; filename=\"b.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" + fake_mp4 + "\r\n"
+              "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"s.png\"\r\nContent-Type: image/png\r\n\r\n" + fake_png + "\r\n--" + mv_b + "--\r\n",
+              "multipart/form-data; boundary=" + mv_b, "POST /v1/videos multipart multi-video accepted");
+    check::require(last_job.refs.size() == 3 && fs::path(last_job.refs[0]).extension() == ".mp4" &&
+                       fs::path(last_job.refs[1]).extension() == ".mp4" && fs::path(last_job.refs[2]).extension() == ".png",
                    "multipart /v1/videos accepts video + ref[] + image and sniffs MP4 ftyp magic");
-    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mv_mp_id));
+
+    run_video(R"({"prompt":"<Audio 1> <Audio 2>","audios":["v1.wav","v2.wav"],"audio":"generate","frames":22})",
+              "application/json", "JSON multi-audio accepted");
+    check::require(last_job.refs == std::vector<std::string>{"v1.wav", "v2.wav"} && last_job.audio == "generate",
+                   "JSON audios[] + mode");
+
+    const std::string fake_wav("RIFF\x24\x00\x00\x00WAVEfmt ", 16), ma_b = "----TelaMaB";
+    run_video("--" + ma_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\ntwo\r\n"
+              "--" + ma_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n"
+              "--" + ma_b + "\r\nContent-Disposition: form-data; name=\"audio\"\r\n\r\ngenerate\r\n"
+              "--" + ma_b + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n" + fake_wav + "\r\n"
+              "--" + ma_b + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"b.wav\"\r\nContent-Type: audio/wav\r\n\r\n" + fake_wav + "\r\n--" + ma_b + "--\r\n",
+              "multipart/form-data; boundary=" + ma_b, "multipart multi-audio accepted");
+    check::require(last_job.audio == "generate" && last_job.refs.size() == 2 &&
+                       fs::path(last_job.refs[0]).extension() == ".wav" && fs::path(last_job.refs[1]).extension() == ".wav",
+                   "multipart separates scalar audio mode from uploaded wavs");
 
     const std::string wb_b = "----TelaWbBoundary";
-    const std::string wb_mp =
-        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nlong clip\r\n" +
-        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n" +
-        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"window_blend\"\r\n\r\nwarmup:4:5\r\n" +
-        "--" + wb_b + "--\r\n";
-    const cli::HttpResponse mp_wb = router.dispatch(
-        make_req("POST", "/v1/videos", wb_mp, "multipart/form-data; boundary=" + wb_b));
-    check::require(mp_wb.status == 202, "POST /v1/videos multipart window_blend=warmup:4:5 accepted");
-    const std::string mp_vid = nlohmann::json::parse(mp_wb.body)["id"].get<std::string>();
-    for (int i = 0; i < 200; ++i) {
-      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mp_vid)).body)["status"] == "completed")
-        break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    run_video("--" + wb_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nlong clip\r\n"
+              "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n"
+              "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"window_blend\"\r\n\r\nwarmup:4:5\r\n--" + wb_b + "--\r\n",
+              "multipart/form-data; boundary=" + wb_b, "POST /v1/videos multipart window_blend=warmup:4:5 accepted");
     const bool forwarded_wb = std::find(last_job.options.begin(), last_job.options.end(),
                                         "window_blend=warmup:4:5") != last_job.options.end();
     check::require(forwarded_wb, "multipart /v1/videos forwards window_blend=warmup:4:5");
-    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mp_vid));
     check::require(router.dispatch(make_req("GET", "/v1/videos/" + vid)).status == 404,
                    "GET /v1/videos/{id} 404 after delete");
 
@@ -700,11 +694,12 @@ int main() {
 
         const std::vector<h3_video> no_guides{};
         const std::vector<h3_picture> no_sheets{};
-        const engine::Pcm no_pcm{};
-        const h3_inputs zero_in = cli::build_inputs(no_guides, no_sheets, t2i.prompt, false, no_pcm,
+        const std::vector<h3_audio_ref> no_audios{};
+        const h3_inputs zero_in = cli::build_inputs(no_guides, no_sheets, no_audios, t2i.prompt,
                                                     1024, 1024, 1, 7, t2i.prompt_neg, t2i.cfg);
         check::require(zero_in.guides == nullptr && zero_in.guide_count == 0 && zero_in.sheet == nullptr &&
-                           zero_in.sheet_count == 0 && std::string(zero_in.prompt_neg) == "blurry" &&
+                           zero_in.sheet_count == 0 && zero_in.audio == nullptr && zero_in.audio_refs == nullptr &&
+                           zero_in.audio_ref_count == 0 && std::string(zero_in.prompt_neg) == "blurry" &&
                            zero_in.cfg_scale == 3.5f,
                        "build_inputs 0-ref + cfg + prompt_neg");
 
@@ -713,13 +708,31 @@ int main() {
         c1.audio.assign(200, 0.1f), c1.audio_rate = 48000;
         c2.frames.assign(5 * 64 * 32 * 3, 20), c2.count = 5, c2.width = 64, c2.height = 32;
         const std::vector<engine::Clip> clips = {c1, c2};
-        const std::vector<cli::GuideRef> grefs = {{"a.mp4", 0.23}, {"b.mp4", 0.5}};
+        const std::vector<cli::GuideRef> grefs = {{"a.mp4", 0.23, 0x1ULL}, {"b.mp4", 0.5, 0x2ULL}};
         const std::vector<h3_video> gviews = cli::make_guide_views(clips, grefs);
-        const h3_inputs mv_in = cli::build_inputs(gviews, no_sheets, t2i.prompt, false, no_pcm, 0, 0, 0, 7);
+        const h3_inputs mv_in = cli::build_inputs(gviews, no_sheets, no_audios, t2i.prompt, 0, 0, 0, 7);
         check::require(mv_in.guide_count == 2 && mv_in.guides[0].megapixels == 0.23 &&
-                           mv_in.guides[0].audio != nullptr && mv_in.guides[1].megapixels == 0.5 &&
-                           mv_in.guides[1].audio == nullptr && mv_in.audio == nullptr,
-                       "make_guide_views + build_inputs preserves per-video mp & embedded audio");
+                           mv_in.guides[0].audio != nullptr && mv_in.guides[0].window_mask == 0x1ULL &&
+                           mv_in.guides[1].megapixels == 0.5 && mv_in.guides[1].audio == nullptr &&
+                           mv_in.guides[1].window_mask == 0x2ULL && mv_in.audio == nullptr,
+                       "make_guide_views + build_inputs preserves per-video mp, embedded audio, and window_mask");
+
+        std::vector<engine::Pcm> pcms = {
+            {.samples = std::vector<float>(400, 0.1f), .count = 200, .rate = 48000},
+            {.samples = std::vector<float>(600, 0.2f), .count = 300, .rate = 32000},
+            {.samples = std::vector<float>(800, 0.3f), .count = 400, .rate = 44100},
+        };
+        const auto av1 = cli::make_audio_views(std::span<const engine::Pcm>(pcms.data(), 1));
+        const auto av3 = cli::make_audio_views(pcms);
+        const h3_inputs a1_in = cli::build_inputs(no_guides, no_sheets, av1, t2i.prompt, 0, 0, 73, 7);
+        const h3_inputs a3_in = cli::build_inputs(no_guides, no_sheets, av3, t2i.prompt, 0, 0, 73, 7);
+        check::require(a1_in.audio == pcms[0].samples.data() && a1_in.audio_ref_count == 1 &&
+                           a3_in.audio == nullptr && a3_in.audio_ref_count == 3 &&
+                           a3_in.audio_refs[0].rate == 48000 && a3_in.audio_refs[1].rate == 32000 && a3_in.audio_refs[2].rate == 44100,
+                       "N=1/N=3 make_audio_views + build_inputs");
+        cli::check_audio_ref_mode(1, std::vector<std::string>{"audio=forced"});
+        cli::check_audio_ref_mode(3, std::vector<std::string>{"audio=forced", "audio=generate"});
+        expect_err([] { cli::check_audio_ref_mode(2, std::vector<std::string>{"audio=forced"}); }, "forced audio", "N=2 forced rejected");
 
         const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
         const std::string fake_mov("\x00\x00\x00\x14" "ftypqt  \x00\x00\x00\x00qt  ", 20);
@@ -853,8 +866,26 @@ int main() {
                            std::abs(r4.mp - 0.23) < 1e-6,
                        "Windows forward-slash video ref with mp size");
         const cli::ParsedRef r5 = cli::parse_ref_spec(R"(E:\path\aud.wav)");
-        check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)",
+        check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)" && r5.window_mask == 0,
                        "Windows drive-letter audio ref");
+        struct ScopeCase { const char* spec; cli::RefKind kind; const char* path; double mp; std::uint64_t mask; };
+        for (const ScopeCase& tc : std::array<ScopeCase, 5>{{
+                 {"tail3s.mp4:w0", cli::RefKind::video, "tail3s.mp4", 0.0, 0x1ULL},
+                 {"clip.mp4:0.5mp:w0-2", cli::RefKind::video, "clip.mp4", 0.5, 0x7ULL},
+                 {"clip.mp4:w0,2:0.23mp", cli::RefKind::video, "clip.mp4", 0.23, 0x5ULL},
+                 {R"(E:\path\sheet.png:640x768:W0,2-4)", cli::RefKind::image, R"(E:\path\sheet.png)",
+                  640.0 * 768.0 / (1024.0 * 1024.0), 0x1DULL},
+                 {R"(E:\dir:w0\vid.mp4)", cli::RefKind::video, R"(E:\dir:w0\vid.mp4)", 0.0, 0ULL},
+             }}) {
+          const cli::ParsedRef pr = cli::parse_ref_spec(tc.spec);
+          check::require(pr.kind == tc.kind && pr.path == tc.path && std::abs(pr.mp - tc.mp) < 1e-6 &&
+                             pr.window_mask == tc.mask,
+                         std::string("parse_ref_spec ") + tc.spec);
+        }
+        for (const char* bad_ref : {"clip.mp4:w", "clip.mp4:w-1", "clip.mp4:w2-1", "clip.mp4:w64", "clip.mp4:w0,",
+                                    "clip.mp4:w,0", "clip.mp4:w0-1-2", "clip.mp4:w0:w1", "clip.mp4:0.5mp:0.23mp",
+                                    "aud.wav:w0"})
+          expect_err([bad_ref] { (void)cli::parse_ref_spec(bad_ref); }, "ref", std::string("reject ") + bad_ref);
       }
     }
 

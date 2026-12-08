@@ -44,7 +44,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                      const __nv_bfloat16* __restrict__ lora_t, const std::uint8_t* __restrict__ q_w,
                      const __half* __restrict__ w_scale, const __nv_bfloat16* __restrict__ lora_up,
                      const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate, int M, int N,
-                     int K, int s_x_stride, int rank, bool n_serpentine) {
+                     int K, int s_x_stride, int w_scale_stride, int rank, bool n_serpentine) {
   static_assert(GroupSize == 64 || GroupSize == 128);
   extern __shared__ std::uint8_t smem_raw[];
   SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         const int r = (tid - 16) * 8;
         const int n_row = global_n_row(r);
         const bool pred = (kt < n_groups) && valid_n_row(r);
-        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
       }
     } else {
       const int g0 = kt * 2;
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         const int g = g0 + gs;
         const int n_row = global_n_row(r);
         const bool pred = (g < n_groups) && valid_n_row(r);
-        cp_async_cg_16(&buf.sB[gs][r], &w_scale[std::size_t(min(g, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+        cp_async_cg_16(&buf.sB[gs][r], &w_scale[std::size_t(min(g, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
       }
     }
     cp_async_commit();
@@ -157,17 +157,13 @@ __global__ void __launch_bounds__(kThreads, 2)
     const StageBuf& buf = sm.main.st[st];
 
     if constexpr (GroupSize == 128) {
-      float sx[4][2];
       std::uint32_t fa0[4][4], fa1[4][4];
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
-        const int r0 = wm * 64 + mi * 16 + gid;
-        sx[mi][0] = __half2float(buf.sA[0][r0]);
-        sx[mi][1] = __half2float(buf.sA[0][r0 + 8]);
-        const int ra = wm * 64 + mi * 16 + (lane & 15);
-        const int ca = lane >> 4;
-        ldmatrix_x4(fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], buf.A + swizzle64_offset(ra, ca));
-        ldmatrix_x4(fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], buf.A + swizzle64_offset(ra, 2 + ca));
+        const int r = wm * 64 + mi * 16 + (lane & 15);
+        const int c = lane >> 4;
+        ldmatrix_x4(fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], buf.A + swizzle64_offset(r, c));
+        ldmatrix_x4(fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], buf.A + swizzle64_offset(r, 2 + c));
       }
 
 #pragma unroll
@@ -178,15 +174,32 @@ __global__ void __launch_bounds__(kThreads, 2)
         else
           b_base = wn * 64 + ni2 * 16;
 
-        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        // Zero-instruction dependency stops ptxas hoisting all 4 ni2 B fragments across acc (0 spills).
+        if (ni2 > 0) {
+          std::uint32_t dep;
+          memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
+          asm volatile("" : "+r"(br) : "r"(dep));
+        }
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
         ldmatrix_x4(b00, b10, b01, b11, buf.B + swizzle64_offset(br, bc));
         ldmatrix_x4(c00, c10, c01, c11, buf.B + swizzle64_offset(br, 2 + bc));
 
-        const float2 sw0 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + t4 * 2]));
-        const float2 sw1 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + 8 + t4 * 2]));
-        mma_s4_k128_fma(fa0, fa1, b00, b10, b01, b11, c00, c10, c01, c11, sx, sw0, sw1, ni2 * 2, ni2 * 2 + 1, acc);
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
+          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b00, b10);
+          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b01, b11);
+          mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c00, c10);
+          mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c01, c11);
+          const int r0 = wm * 64 + mi * 16 + gid;
+          const float2 sw0 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + t4 * 2]));
+          const float2 sw1 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + 8 + t4 * 2]));
+          accumulate_s4_pair(d0, d1, d2, d3, e0, e1, e2, e3, __half2float(buf.sA[0][r0]),
+                             __half2float(buf.sA[0][r0 + 8]), sw0, sw1, acc[mi][n0], acc[mi][n1]);
+        }
       }
     } else {
       const int g_base = kt * 2;
@@ -271,14 +284,8 @@ __global__ void __launch_bounds__(kThreads, 2)
       __syncthreads();
 
       const int k_steps = (r_rem + 15) >> 4;
+#pragma unroll 1
       for (int ks = 0; ks < k_steps; ++ks) {
-        std::uint32_t fa[4][4];
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          const int r = wm * 64 + mi * 16 + (lane & 15);
-          const int c = ks * 2 + (lane >> 4);
-          ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sT_ptr + swizzle128_offset(r, c));
-        }
 #pragma unroll
         for (int ni2 = 0; ni2 < 4; ++ni2) {
           int b_base;
@@ -293,10 +300,12 @@ __global__ void __launch_bounds__(kThreads, 2)
           const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 #pragma unroll
           for (int mi = 0; mi < 4; ++mi) {
-            mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], fa[mi][0], fa[mi][1],
-                              fa[mi][2], fa[mi][3], b0_0, b1_0);
-            mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], fa[mi][0], fa[mi][1],
-                              fa[mi][2], fa[mi][3], b0_1, b1_1);
+            std::uint32_t a0, a1, a2, a3;
+            const int r = wm * 64 + mi * 16 + (lane & 15);
+            const int c = ks * 2 + (lane >> 4);
+            ldmatrix_x4(a0, a1, a2, a3, sT_ptr + swizzle128_offset(r, c));
+            mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, b0_0, b1_0);
+            mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, b0_1, b1_1);
           }
         }
       }
@@ -376,7 +385,7 @@ struct Gemm256Args {
   const __nv_bfloat16* bias;
   __nv_bfloat16* y;
   Gate gate;
-  int M, N, K, s_x_stride, rank;
+  int M, N, K, s_x_stride, w_scale_stride, rank;
   bool n_serpentine;
 };
 
@@ -437,7 +446,7 @@ __global__ void __launch_bounds__(256, 1)
     } else if (tid < 48) {
       const int r = (tid - 32) * 8, n_row = global_n_row(r);
       const bool pred = valid_n_row(r);
-      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
+      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.w_scale_stride, std::size_t(pred ? n_row : 0)), pred);
     }
     cp_async_commit();
   };
@@ -668,7 +677,7 @@ void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate g
   if (grid <= 0) return;
   Gemm256Args args{static_cast<const std::uint8_t*>(x.codes), x.group_scale, x.lora_t,
                    static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
-                   x.rows, w.rows, w.cols, x.scale_stride, w.rank, use_n_serpentine_swizzle(dev)};
+                   x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev)};
   gemm_int4_g256_kernel<Epilogue, HasBias><<<grid, 256, kSmemBytes256, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -684,19 +693,8 @@ void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate 
   gemm_int4_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(
       static_cast<const std::uint8_t*>(x.codes), x.group_scale, x.lora_t,
       static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate, x.rows, w.rows, w.cols,
-      x.scale_stride, w.rank, use_n_serpentine_swizzle(dev));
+      x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev));
   CUDA_CHECK(cudaGetLastError());
-}
-
-template <EpilogueKind Epilogue, int GroupSize>
-void dispatch_gemm_group(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {
-    if (w.bias != nullptr) {
-      dispatch_gemm_impl<Epilogue, GroupSize, true>(x, w, y, gate, stream);
-      return;
-    }
-  }
-  dispatch_gemm_impl<Epilogue, GroupSize, false>(x, w, y, gate, stream);
 }
 
 }
@@ -721,13 +719,15 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
     return;
   }
   const int grp = validate_gemm_args<Epilogue>(x, w, "int4 gemm");
-  if (grp == 256) {
-    if constexpr (Epilogue != EpilogueKind::DualSwiGLU) { if (w.bias != nullptr) { dispatch_gemm_256<Epilogue, true>(x, w, y, gate, stream); return; } }
-    dispatch_gemm_256<Epilogue, false>(x, w, y, gate, stream);
-  } else if (grp == 128)
-    dispatch_gemm_group<Epilogue, 128>(x, w, y, gate, stream);
-  else
-    dispatch_gemm_group<Epilogue, 64>(x, w, y, gate, stream);
+  auto run_bias = [&]<bool HasBias>() {
+    if (grp == 256) dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream);
+    else if (grp == 128) dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream);
+    else dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream);
+  };
+  if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {
+    if (w.bias != nullptr) { run_bias.template operator()<true>(); return; }
+  }
+  run_bias.template operator()<false>();
 }
 
 template void launch_gemm<EpilogueKind::Plain>(const Coded&, const Weight&, __nv_bfloat16*, Gate, cudaStream_t);

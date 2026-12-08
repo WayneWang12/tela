@@ -29,6 +29,7 @@ using parse::vram_budget_bytes;
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
     opts.loras.clear();
+    opts.auto_preset_lora_count = 0;
     opts.extra.push_back("lora=none");
     has_loras = true;
     return;
@@ -45,7 +46,10 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   }
   lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
-  if (!has_loras) opts.loras.clear();
+  if (!has_loras) {
+    opts.loras.clear();
+    opts.auto_preset_lora_count = 0;
+  }
   has_loras = true;
   opts.loras.push_back(file);
 }
@@ -104,6 +108,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
     return;
   }
   if (norm == "preset") {
+    opts.history.push_back({OptionEvent::Kind::preset_begin, {}});
     for (const auto& [line, p] : read_preset_lines(value)) {
       try {
         apply_pair(opts, p, has_loras);
@@ -111,10 +116,13 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
         throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
       }
     }
+    opts.history.push_back({OptionEvent::Kind::preset_end, {}});
     return;
   }
-  if (apply_option(opts, norm, value, has_loras)) return;
-  opts.extra.push_back(has_eq ? (norm + "=" + std::string(value)) : std::move(norm));
+  const bool handled = apply_option(opts, norm, value, has_loras);
+  std::string raw = has_eq ? (norm + "=" + std::string(value)) : std::move(norm);
+  opts.history.push_back({OptionEvent::Kind::pair, handled ? std::move(raw) : raw});
+  if (!handled) opts.extra.push_back(std::move(raw));
 }
 
 }
@@ -172,6 +180,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_preload_codecs = true;
     return true;
   }
+  if (norm == "one-shot" || norm == "oneshot") {
+    opts.is_oneshot = toggle(norm, value);
+    return true;
+  }
   if (norm == "vram-budget") {
     opts.vram_budget_bytes = vram_budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
@@ -220,11 +232,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 25> k_keys = {
+  static constexpr std::array<std::string_view, 27> k_keys = {
       "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
       "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
-      "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg", "quant", "sampler",
-      "steps", "megapixels",
+      "one-shot", "oneshot", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
+      "quant", "sampler", "steps", "megapixels",
   };
   return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
 }
@@ -264,9 +276,14 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
 }
 
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras) {
+  for (const std::string_view pair : pairs) apply_pair(opts, pair, has_loras);
+}
+
 Options parse(std::span<const std::string_view> pairs, Options base) {
+  if (!pairs.empty() && !base.history.empty()) base.history.push_back({OptionEvent::Kind::call_break, {}});
   bool has_loras = false;
-  for (const std::string_view pair : pairs) apply_pair(base, pair, has_loras);
+  apply_pairs(base, pairs, has_loras);
   return base;
 }
 

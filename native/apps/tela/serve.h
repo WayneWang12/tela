@@ -120,37 +120,41 @@ struct ServeOptionPolicy {
   std::string startup_family;
 };
 
+inline bool has_option_key(std::span<const std::string> opts, std::string_view key) {
+  return std::any_of(opts.begin(), opts.end(), [&](const std::string& o) {
+    return parse::split_pair(o, true).key == key;
+  });
+}
+
 inline void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy) {
   policy.global_options.clear();
   policy.startup_family_options.clear();
-  bool has_preload = false;
-  std::vector<std::string_view> views;
-  views.reserve(engine_options.size());
-  for (const std::string& o : engine_options) views.emplace_back(o);
+  std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
   policy.startup_family_options = parsed.extra;
 
-  for (const std::string& o : engine_options) {
-    const auto [k, v, has_eq] = parse::split_pair(o, true);
-    if (k == "checkpoint" || k == "preset" || k == "reset") continue;
-    if (!engine::is_engine_option_key(k)) continue;
-    if (k == "preload-codecs") has_preload = true;
+  for (const engine::OptionEvent& ev : parsed.history) {
+    if (ev.kind != engine::OptionEvent::Kind::pair) continue;
+    const auto [k, v, has_eq] = parse::split_pair(ev.text, true);
+    if (k == "checkpoint" || !engine::is_engine_option_key(k)) continue;
     if (k == "quant" && has_eq) {
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
       if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text")
         continue;
     }
     if (k == "lora" && has_eq && ascii_lower(v).ends_with(":ref")) continue;
-    policy.global_options.push_back(o);
+    policy.global_options.push_back(ev.text);
   }
-  if (!has_preload) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
+  if (!parsed.has_explicit_preload_codecs)
+    policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
 }
 
 inline std::vector<std::string> build_effective_options(
     const ServeOptionPolicy& policy, const std::string& resolved_ckpt, const std::string& target_family,
     std::span<const std::string> job_opts) {
   std::vector<std::string> eff = policy.global_options;
-  if (!resolved_ckpt.empty()) eff.push_back("checkpoint=" + resolved_ckpt);
+  const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
+  if (!resolved_ckpt.empty() && !has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family) {
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
   }
@@ -158,14 +162,16 @@ inline std::vector<std::string> build_effective_options(
     if (parse::split_pair(o, true).key == "checkpoint") continue;
     eff.push_back(o);
   }
+  if (!resolved_ckpt.empty() && has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }
 
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
-struct SheetRef { std::filesystem::path path; double mp = 0; };
-struct GuideRef { std::filesystem::path path; double mp = 0; };
+struct MediaRef { std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
+using SheetRef = MediaRef;
+using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
-struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; };
+struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
 
 struct MultipartPart {
   std::string name, filename, content_type, data;
@@ -300,13 +306,50 @@ inline std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept 
   return std::nullopt;
 }
 
+inline std::uint64_t parse_window_scope(std::string_view text, const std::string& full_spec) {
+  auto bad = [&](std::string_view reason) -> std::uint64_t {
+    throw std::runtime_error("--ref window scope ':" + std::string(text) + "' in '" + full_spec + "': " + std::string(reason));
+  };
+  if (text.size() < 2 || (text[0] != 'w' && text[0] != 'W'))
+    return bad("expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
+  std::uint64_t mask = 0;
+  for (std::string_view rest = text.substr(1);;) {
+    const std::size_t comma = rest.find(',');
+    const std::string_view item = rest.substr(0, comma);
+    const std::size_t dash = item.find('-');
+    int lo = -1, hi = -1;
+    const bool ok = dash == std::string_view::npos
+                        ? (read_integer(item, lo) && (hi = lo, true))
+                        : (read_integer(item.substr(0, dash), lo) && read_integer(item.substr(dash + 1), hi));
+    if (!ok || lo < 0 || hi < lo || hi >= 64) return bad("indices must satisfy 0 <= start <= end <= 63");
+    for (int i = lo; i <= hi; ++i) mask |= std::uint64_t(1) << i;
+    if (comma == std::string_view::npos) return mask;
+    rest.remove_prefix(comma + 1);
+  }
+}
+
 inline ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
+  std::uint64_t window_mask = 0;
   const std::size_t sep = spec.find_last_of("/\\");
-  if (const std::size_t colon = spec.rfind(':');
-      colon != std::string::npos && (sep == std::string::npos || colon > sep)) {
-    if ((size = parse_size(std::string_view(spec).substr(colon + 1)))) path_str = spec.substr(0, colon);
+  while (true) {
+    const std::size_t colon = path_str.rfind(':');
+    if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
+    const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
+    if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
+      if (size) throw std::runtime_error("--ref specifies duplicate size suffix in '" + spec + "'");
+      size = *parsed_sz;
+      path_str.erase(colon);
+      continue;
+    }
+    if (!suffix.empty() && (suffix[0] == 'w' || suffix[0] == 'W') && suffix.find('.') == std::string_view::npos) {
+      if (window_mask != 0) throw std::runtime_error("--ref specifies duplicate window scope in '" + spec + "'");
+      window_mask = parse_window_scope(suffix, spec);
+      path_str.erase(colon);
+      continue;
+    }
+    break;
   }
   if (path_str.empty()) throw std::runtime_error("--ref is missing a file path in '" + spec + "'");
   const std::filesystem::path path(path_str);
@@ -329,16 +372,30 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
         mp = double(size->w) * size->h / (1024.0 * 1024.0);
       }
     }
-    return {RefKind::image, path, mp};
+    return {RefKind::image, path, mp, window_mask};
   }
   if (*kind == RefKind::video) {
     if (size && size->is_wh) throw std::runtime_error("--ref video size must be <float>mp, got '" + spec + "'");
     if (size && size->mp <= 0) throw std::runtime_error("--ref video size must be positive, got '" + spec + "'");
-    return {RefKind::video, path, size ? size->mp : 0.0};
+    return {RefKind::video, path, size ? size->mp : 0.0, window_mask};
   }
   if (size) throw std::runtime_error("--ref audio does not take a :<size> suffix, got '" + spec + "'");
-  return {RefKind::audio, path, 0};
+  if (window_mask != 0) throw std::runtime_error("--ref audio does not take a :w<spec> suffix, got '" + spec + "'");
+  return {RefKind::audio, path, 0, 0};
 }
+
+struct RefBundle {
+  std::vector<SheetRef> sheets;
+  std::vector<GuideRef> guides;
+  std::vector<std::filesystem::path> audios;
+
+  void add(const std::string& spec) {
+    const ParsedRef r = parse_ref_spec(spec);
+    if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask});
+    else if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
+    else audios.push_back(r.path);
+  }
+};
 
 inline void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
                             const char* label = "--size") {
@@ -419,6 +476,16 @@ inline std::vector<engine::Clip> read_clips_parallel(std::span<const GuideRef> g
   return out;
 }
 
+inline std::vector<h3_picture> make_sheet_views(std::span<const engine::Picture> pics,
+                                                std::span<const SheetRef> refs) {
+  std::vector<h3_picture> views;
+  views.reserve(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i)
+    views.push_back({pics[i].rgb.data(), pics[i].width, pics[i].height,
+                     i < refs.size() ? refs[i].mp : 0.0, i < refs.size() ? refs[i].window_mask : 0});
+  return views;
+}
+
 inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clips,
                                               std::span<const GuideRef> refs = {}) {
   std::vector<h3_video> views;
@@ -427,17 +494,76 @@ inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clip
     const engine::Clip& c = clips[i];
     if (c.frames.empty() || c.count <= 0) continue;
     const double mp = i < refs.size() ? refs[i].mp : 0.0;
+    const std::uint64_t mask = i < refs.size() ? refs[i].window_mask : 0;
     views.push_back(h3_video{
         c.frames.data(), c.count, c.width, c.height, 24.f, mp,
         c.audio.empty() ? nullptr : c.audio.data(),
-        int(c.audio.size() / 2), c.audio_rate, c.audio.empty() ? 0 : 2,
+        int(c.audio.size() / 2), c.audio_rate, c.audio.empty() ? 0 : 2, mask,
     });
   }
   return views;
 }
 
+inline RefBundle parse_refs(const std::vector<std::string>& refs) {
+  RefBundle out;
+  for (const std::string& spec : refs) out.add(spec);
+  return out;
+}
+
+inline std::vector<h3_audio_ref> make_audio_views(std::span<const engine::Pcm> sounds) {
+  std::vector<h3_audio_ref> views;
+  views.reserve(sounds.size());
+  for (const engine::Pcm& s : sounds)
+    if (!s.samples.empty()) views.push_back(h3_audio_ref{s.samples.data(), int(s.samples.size() / 2), s.rate, 2});
+  return views;
+}
+
+struct LoadedRefs {
+  std::vector<engine::Picture> sheets;
+  std::vector<engine::Clip> clips;
+  std::vector<engine::Pcm> sounds;
+  std::vector<h3_picture> sheet_views;
+  std::vector<h3_video> guide_views;
+  std::vector<h3_audio_ref> audio_views;
+};
+
+inline LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
+  LoadedRefs out;
+  out.sheets.reserve(refs.sheets.size());
+  for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
+  out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
+  out.clips = read_clips_parallel(refs.guides, max_clip_frames);
+  out.guide_views = make_guide_views(out.clips, refs.guides);
+  out.sounds.reserve(refs.audios.size());
+  for (const std::filesystem::path& p : refs.audios) out.sounds.push_back(engine::read_pcm(p));
+  out.audio_views = make_audio_views(out.sounds);
+  return out;
+}
+
+inline LoadedRefs load_render_refs(const RefBundle& refs, int frames) {
+  try {
+    return load_refs(refs, frames > 0 ? frames + 32 : 0);
+  } catch (const BadRequest&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw BadRequest(e.what(), "refs");
+  }
+}
+
+inline void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts) {
+  if (audio_ref_count <= 1) return;
+  bool is_forced = false;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (has_eq && k == "audio" && is_audio_mode_word(v)) is_forced = ascii_lower(v) == "forced";
+  }
+  if (is_forced)
+    throw std::runtime_error("forced audio takes a single soundtrack, got " + std::to_string(audio_ref_count) +
+                             " audio refs; pass --audio generate for multiple voice refs");
+}
+
 inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<const h3_picture> sheet_views,
-                              const std::string& prompt, bool has_external_audio, const engine::Pcm& sound,
+                              std::span<const h3_audio_ref> audio_views, const std::string& prompt,
                               int width, int height, int frames, std::uint64_t seed,
                               const std::string& prompt_neg = {}, float cfg_scale = 0.0f) {
   h3_inputs in{};
@@ -449,11 +575,14 @@ inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<c
     in.sheet = sheet_views[0].rgb, in.sheet_width = sheet_views[0].width, in.sheet_height = sheet_views[0].height;
     in.sheets = sheet_views.data(), in.sheet_count = int(sheet_views.size());
   }
-  in.prompt = prompt.c_str(), in.prompt_neg = prompt_neg.empty() ? nullptr : prompt_neg.c_str(), in.cfg_scale = cfg_scale;
-  if (has_external_audio && !sound.samples.empty()) {
-    in.audio = sound.samples.data(), in.audio_samples = int(sound.samples.size() / 2);
-    in.audio_rate = sound.rate, in.audio_channels = 2;
+  if (!audio_views.empty()) {
+    if (audio_views.size() == 1) {
+      in.audio = audio_views[0].pcm, in.audio_samples = audio_views[0].samples;
+      in.audio_rate = audio_views[0].rate, in.audio_channels = audio_views[0].channels;
+    }
+    in.audio_refs = audio_views.data(), in.audio_ref_count = int(audio_views.size());
   }
+  in.prompt = prompt.c_str(), in.prompt_neg = prompt_neg.empty() ? nullptr : prompt_neg.c_str(), in.cfg_scale = cfg_scale;
   in.width = width, in.height = height, in.frames = frames, in.seed = seed;
   return in;
 }
@@ -1060,6 +1189,8 @@ inline void apply_model_field(const std::string& model, std::string_view default
   const std::string low = ascii_lower(model);
   if (model.empty() || low == "default" || low == "tela" || model == default_model) {
     job.model = std::string(default_model.empty() ? std::string_view("tela") : default_model);
+    if (!model.empty() && model == default_model && has_option_key(job.options, "preset"))
+      job.options.push_back("checkpoint=" + job.model);
     return;
   }
   const std::string resolved = resolve_model_name(model_roots, model);
@@ -1086,6 +1217,18 @@ inline void parse_form_scalar(const std::string& name, const std::string& val, n
   } else if (name == "gpu_limit") {
     try { j[name] = parse::gpu_limit("gpu_limit", val); }
     catch (const std::exception& e) { throw BadRequest(e.what(), "gpu_limit"); }
+  } else if (name == "options" || name == "options[]") {
+    if (!j.contains("options") || !j["options"].is_array()) j["options"] = nlohmann::json::array();
+    const std::string_view sv = parse::trim(val);
+    if (!sv.empty() && sv.front() == '[') {
+      nlohmann::json arr;
+      try { arr = nlohmann::json::parse(sv); }
+      catch (const std::exception& e) { throw BadRequest(std::string("invalid JSON in 'options': ") + e.what(), "options"); }
+      if (!arr.is_array()) throw BadRequest("'options' must be an array of strings", "options");
+      for (const auto& item : arr) j["options"].push_back(item);
+    } else if (!val.empty()) {
+      j["options"].push_back(val);
+    }
   } else {
     j[name] = val;
   }
@@ -1098,8 +1241,11 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
   if (low_ct.find("multipart/form-data") != std::string::npos) {
     nlohmann::json j = nlohmann::json::object();
     for (const MultipartPart& part : parse_multipart(req.content_type, req.body)) {
+      const bool is_audio_upload =
+          (part.name == "audio" || part.name == "audio[]") && (!part.filename.empty() || !part.content_type.empty());
       if (part.name == "image" || part.name == "image[]" || part.name == "ref" || part.name == "ref[]" ||
-          part.name == "refs" || part.name == "video" || part.name == "video[]" || part.name == "input_reference") {
+          part.name == "refs" || part.name == "video" || part.name == "video[]" || part.name == "input_reference" ||
+          is_audio_upload) {
         if (!part.filename.empty() || !part.content_type.empty()) {
           refs_out.push_back(materialize_upload(tmp_dir, seq, part.data, part.filename, tracked));
         } else if (!part.data.empty()) {
@@ -1124,7 +1270,7 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
       else throw BadRequest(std::string("'") + key + "' must be a non-empty string", key);
     }
   }
-  for (const char* key : {"images", "videos"}) {
+  for (const char* key : {"images", "videos", "audios"}) {
     if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
       if (!it->is_array()) throw BadRequest(std::string("'") + key + "' must be an array of strings", key);
       for (const auto& item : *it) {
@@ -1209,10 +1355,11 @@ class ApiRouter {
   ApiRouter& operator=(const ApiRouter&) = delete;
 
   void shutdown() noexcept {
+    std::lock_guard<std::mutex> slk(shutdown_mu_);
     {
       std::lock_guard<std::mutex> lk(jobs_mu_);
-      if (stopped_) return;
-      stopped_ = true;
+      if (stopped_.load(std::memory_order_acquire)) return;
+      stopped_.store(true, std::memory_order_release);
     }
     jobs_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -1221,6 +1368,7 @@ class ApiRouter {
       for (const auto& [_, rec] : jobs_) remove_job_files(*rec);
       jobs_.clear();
       queue_.clear();
+      job_order_.clear();
     }
     {
       std::lock_guard<std::mutex> lk(img_mu_);
@@ -1379,12 +1527,24 @@ class ApiRouter {
 
   void populate_job_common(const detail::JsonReader& r, std::span<const std::filesystem::path> uploaded_refs,
                            const std::string& mask_path, std::span<const parse::ModelRoot> roots,
-                           RenderJob& job) const {
+                           RenderJob& job, bool is_image_edit = false) const {
     job.prompt = r.req_str("prompt", "string");
     detail::parse_common_sampling(r, job);
     detail::parse_media_fields(r, job);
     for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
-    if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+    if (!mask_path.empty()) {
+      const bool has_canvas = has_option_key(job.options, "canvas");
+      if (is_image_edit) {
+        if (!has_canvas && !job.refs.empty()) {
+          const std::size_t idx = !uploaded_refs.empty() ? (job.refs.size() - uploaded_refs.size()) : 0;
+          job.options.push_back("canvas=" + parse_ref_spec(job.refs[idx]).path.string());
+          job.refs.erase(job.refs.begin() + static_cast<std::ptrdiff_t>(idx));
+        }
+        job.options.push_back("mask=" + mask_path);
+      } else {
+        job.options.push_back((has_canvas ? "mask=" : "ref_mask=") + mask_path);
+      }
+    }
     detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
   }
 
@@ -1406,8 +1566,8 @@ class ApiRouter {
     else if (out_fmt != "png") throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
 
     RenderJob job;
-    populate_job_common(r, uploaded_refs, mask_path, active_model_roots(), job);
-    if (require_image && job.refs.empty())
+    populate_job_common(r, uploaded_refs, mask_path, active_model_roots(), job, require_image);
+    if (require_image && job.refs.empty() && !has_option_key(job.options, "canvas"))
       throw BadRequest("at least one 'image' or 'ref' is required for edits", "image");
     job.frames = 1;
     detail::validate_job_geometry(job);
@@ -1437,6 +1597,11 @@ class ApiRouter {
 
   void store_image_artifact(const std::string& id, const std::filesystem::path& path, const std::string& mime) {
     std::lock_guard<std::mutex> lk(img_mu_);
+    if (stopped_.load(std::memory_order_acquire)) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+      return;
+    }
     images_[id] = {path, mime};
     image_order_.push_back(id);
     while (image_order_.size() > k_max_image_artifacts) {
@@ -1516,6 +1681,10 @@ class ApiRouter {
     nlohmann::json body;
     {
       std::lock_guard<std::mutex> lk(jobs_mu_);
+      if (stopped_.load(std::memory_order_acquire)) {
+        remove_job_files(*rec);
+        return json_response(503, openai_error(503, "server shutting down"));
+      }
       std::size_t active = 0;
       for (const auto& [_, e] : jobs_)
         if (e->status == VideoJobStatus::queued || e->status == VideoJobStatus::in_progress) ++active;
@@ -1623,8 +1792,8 @@ class ApiRouter {
       std::shared_ptr<VideoRecord> rec;
       {
         std::unique_lock<std::mutex> lk(jobs_mu_);
-        jobs_cv_.wait(lk, [&] { return stopped_ || !queue_.empty(); });
-        if (stopped_) return;
+        jobs_cv_.wait(lk, [&] { return stopped_.load(std::memory_order_acquire) || !queue_.empty(); });
+        if (stopped_.load(std::memory_order_acquire)) return;
         const std::string id = std::move(queue_.front());
         queue_.pop_front();
         const auto it = jobs_.find(id);
@@ -1641,6 +1810,17 @@ class ApiRouter {
         if (rec->status == VideoJobStatus::in_progress) rec->progress = std::clamp(pct, 1, 99);
       };
 
+      auto fail_job = [&](std::string msg) {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        rec->error = std::move(msg);
+        rec->status = VideoJobStatus::failed;
+        rec->completed_at = unix_now();
+        rec->ended_tp = Clock::now();
+        rec->has_ended = true;
+        std::error_code ec;
+        std::filesystem::remove(rec->output_path, ec);
+      };
+
       try {
         RenderResult res = run_render(rec->job, on_progress);
         std::lock_guard<std::mutex> lk(jobs_mu_);
@@ -1651,14 +1831,9 @@ class ApiRouter {
         rec->ended_tp = Clock::now();
         rec->has_ended = true;
       } catch (const std::exception& e) {
-        std::lock_guard<std::mutex> lk(jobs_mu_);
-        rec->error = e.what();
-        rec->status = VideoJobStatus::failed;
-        rec->completed_at = unix_now();
-        rec->ended_tp = Clock::now();
-        rec->has_ended = true;
-        std::error_code ec;
-        std::filesystem::remove(rec->output_path, ec);
+        fail_job(e.what());
+      } catch (...) {
+        fail_job("unknown render error");
       }
 
       std::vector<std::filesystem::path> inputs_to_rm;
@@ -1676,9 +1851,10 @@ class ApiRouter {
   bool owns_work_dir_ = false;
   std::atomic<std::uint64_t> seq_{0}, renders_{0};
 
+  std::mutex shutdown_mu_;
   std::mutex jobs_mu_;
   std::condition_variable jobs_cv_;
-  bool stopped_ = false;
+  std::atomic<bool> stopped_{false};
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs_;
   std::deque<std::string> job_order_, queue_;
   std::thread worker_;
@@ -1686,6 +1862,23 @@ class ApiRouter {
   std::mutex img_mu_;
   std::map<std::string, ImageArtifact> images_;
   std::deque<std::string> image_order_;
+};
+
+class HttpServer {
+ public:
+  HttpServer(ApiRouter& router, std::string host, int port, int max_workers = 64);
+  ~HttpServer() noexcept;
+  HttpServer(const HttpServer&) = delete;
+  HttpServer& operator=(const HttpServer&) = delete;
+
+  int port() const noexcept;
+  const std::string& host() const noexcept;
+  void run(const std::atomic<bool>* external_stop = nullptr);
+  void stop() noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 int serve(const ServeConfig& cfg);

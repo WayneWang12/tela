@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -64,12 +65,13 @@ class PinnedUploader {
   }
   void upload_streamed(void* dst_dev, const Copy& copy, cudaStream_t stream);
   void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream);
+  void download(void* dst_host, const void* src_dev, std::size_t bytes, cudaStream_t stream);
   void read_host(void* dst_host, const ByteSource& src);
   void read_host_batch(std::span<const HostCopy> copies);
   void drain() noexcept;
   void release_gpu() noexcept;
   void release_staging() noexcept;
-  bool ready() const noexcept { return ready_; }
+  bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
 
  private:
   enum class JobKind : std::uint8_t { copy_warm, read_direct, read_cached };
@@ -105,6 +107,9 @@ class PinnedUploader {
   static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
+  void drain_locked() noexcept;
+  void release_gpu_locked() noexcept;
+  void release_staging_locked() noexcept;
   void clear_gpu_buffers() noexcept;
   void stop_workers() noexcept;
   void release() noexcept;
@@ -117,10 +122,11 @@ class PinnedUploader {
   bool in_flight_[2] = {false, false};
   int slot_ = 0;
   bool gpu_init_attempted_ = false;
-  bool ready_ = false;
+  std::atomic<bool> ready_{false};
   std::byte* host_bounce_ = nullptr;
   std::size_t host_bounce_alloc_bytes_ = 0;
   std::vector<std::thread> workers_;
+  std::mutex op_mu_;
   std::mutex mu_;
   std::condition_variable cv_;
   std::condition_variable done_cv_;

@@ -204,7 +204,7 @@ Encoded encode_prompt(text_encoder::Encoder& encoder, std::string_view prompt,
       prompt_format::build(text_encoder::tokenizer(encoder), te, prompt, sizes);
   // The transformer was trained on the last decoder layer's output, before the encoder's own final
   // norm, so that norm stays off.
-  const std::vector<__nv_bfloat16> all = text_encoder::encode_tokens(
+  const std::vector<__nv_bfloat16> all = text_encoder::encode(
       encoder,
       {.ids = built.tokens.ids,
        .positions = built.tokens.positions,
@@ -475,8 +475,12 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     }
     if (do_cfg)
       h3::model::steps::cfg_combine(velocity, passes[1].velocity, cfg_scale, target_floats, stream);
-    h3::model::steps::advance(state, velocity, target_floats,
-                              sigmas[std::size_t(step) + 1] - sigmas[std::size_t(step)], stream);
+    // The flow-matching Euler step for a model that predicts the velocity: `x += dt * velocity`.
+    // At the last step `dt == -sigma`, which lands exactly on the clean sample, so the schedule
+    // needs no special case for it.
+    const float dt = sigmas[std::size_t(step) + 1] - sigmas[std::size_t(step)];
+    h3::model::steps::linear(state, velocity, nullptr, nullptr, nullptr, target_floats,
+                             {.c_x = 1.f, .w0 = dt}, stream);
     step_end.record(stream);
     step_end.sync();
     float step_ms = 0.f;

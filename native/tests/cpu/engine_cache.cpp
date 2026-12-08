@@ -77,19 +77,27 @@ engine::Encoders stand_ins(Counts& counts) {
   e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
     ++counts.sound;
     const std::vector<h3_video> vids = engine::input_guides(in);
+    const std::vector<h3_audio_ref> sa_in = engine::standalone_audios(in);
     engine::Sound out;
     out.guide_refs.resize(g.guides.size());
     for (std::size_t i = 0; i < g.guides.size(); ++i) {
       if (g.guides[i].audio.reference_t > 0) {
-        const std::uint64_t h = hash_of(vids[i].audio, std::size_t(g.guides[i].audio.cut) * 2 * sizeof(float));
+        const std::uint64_t h =
+            hash_of(vids[i].audio, std::size_t(g.guides[i].audio.cut) * std::max(1, vids[i].audio_channels) * sizeof(float));
         out.guide_refs[i] = {values(std::size_t(64) * g.guides[i].audio.reference_t, h), g.guides[i].audio.reference_t};
-        if (g.guides.size() == 1) out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+        if (g.guides.size() == 1 && g.standalone_audios.empty())
+          out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
       }
     }
-    if (g.standalone_audio.reference_t > 0) {
-      const std::uint64_t h = hash_of(in.audio, std::size_t(g.standalone_audio.cut) * 2 * sizeof(float));
-      out.standalone_ref = {values(std::size_t(64) * g.standalone_audio.reference_t, h), g.standalone_audio.reference_t};
-      out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+    out.standalone_refs.resize(g.standalone_audios.size());
+    for (std::size_t i = 0; i < g.standalone_audios.size(); ++i) {
+      if (g.standalone_audios[i].reference_t > 0) {
+        const std::uint64_t h = hash_of(
+            sa_in[i].pcm, std::size_t(g.standalone_audios[i].cut) * std::max(1, sa_in[i].channels) * sizeof(float));
+        out.standalone_refs[i] = {values(std::size_t(64) * g.standalone_audios[i].reference_t, h),
+                                  g.standalone_audios[i].reference_t};
+        if (g.standalone_audios.size() == 1) out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+      }
     }
     return out;
   };
@@ -251,6 +259,116 @@ int main() {
       g_non_rm.is_remake = false;
       log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_non_rm, false, nullptr).is_hit; });
       check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
+
+      std::vector<std::uint8_t> sh_a(std::size_t(64) * 64 * 3, 11), sh_b(std::size_t(64) * 64 * 3, 22);
+      h3_picture two_pics[2] = {{sh_a.data(), 64, 64, 0.0}, {sh_b.data(), 64, 64, 0.0}};
+      h3_inputs two_in = rm_in;
+      two_in.sheets = two_pics, two_in.sheet_count = 2;
+      engine::PackSettings two_s = rm_s;
+      two_s.pins = {-1, 0};
+      const engine::Geometry g_tail = engine::geometry(two_in, two_s);
+      two_s.pins = {0, -1};
+      const engine::Geometry g_head = engine::geometry(two_in, two_s);
+      int two_kf = 0;
+      engine::Encoders two_enc{};
+      two_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
+      };
+      two_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+        return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4},
+                                          {std::vector<float>(24 * 16, 2.f), 4, 4}};
+      };
+      two_enc.guides = [&](const h3_inputs&, const engine::Geometry&) {
+        return std::vector<engine::Guide>{{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4}};
+      };
+      two_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+        return engine::Sound{{}, {}, {std::vector<float>(std::size_t(64) * g.audio_t, 0.f), g.audio_t}};
+      };
+      two_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
+        ++two_kf;
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(24 * 16, 1.f), 1, 4, 4}};
+      };
+      engine::Cache two_cache("partial-pins-v1", std::move(two_enc));
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_tail, false, nullptr).is_hit; });
+      check::require(!is_hit && two_kf == 1, "partial --pins cold cache encodes the one pinned sheet");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_tail, false, nullptr).is_hit; });
+      check::require(is_hit && two_kf == 1, "partial --pins warm cache hits");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=hit");
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_head, false, nullptr).is_hit; });
+      check::require(!is_hit && two_kf == 2,
+                     "moving the pin to the other --ref busts keyframes even though both compact to pins={0}");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=miss");
+
+      std::vector<std::uint8_t> ma_sh(std::size_t(64) * 64 * 3, 77);
+      std::vector<float> a1(48000 * 2, 0.1f), a2(48000 * 2, 0.2f), a3(32000 * 2, 0.3f);
+      const h3_audio_ref refs3[3] = {{a1.data(), 48000, 48000, 2}, {a2.data(), 48000, 48000, 2}, {a3.data(), 32000, 32000, 2}};
+      const h3_audio_ref refs2_swap[2] = {refs3[1], refs3[0]};
+      h3_inputs ma{};
+      ma.sheet = ma_sh.data(), ma.sheet_width = 64, ma.sheet_height = 64, ma.prompt = "<Audio 1> <Audio 2>";
+      ma.width = 128, ma.height = 128, ma.frames = 22, ma.audio_refs = refs3, ma.audio_ref_count = 2;
+      engine::PackSettings ma_s;
+      ma_s.audio_mode = engine::AudioMode::generate;
+      const engine::Geometry gma2 = engine::geometry(ma, ma_s);
+
+      Counts ac;
+      engine::Cache acache("encoders-v1", stand_ins(ac));
+      auto step = [&](const char* label, const h3_inputs& in, const engine::Geometry& g, int p, int s, int sd, const char* want_log) {
+        log = logged([&] { is_hit = acache.refresh(in, g).is_hit; });
+        expect_counts(label, ac, p, s, 0, sd);
+        expect_log(log, want_log);
+      };
+      step("2-audio cold", ma, gma2, 1, 1, 1, "prompt=miss sheet=miss guide=miss sound=miss");
+      step("2-audio warm", ma, gma2, 1, 1, 1, "prompt=hit sheet=hit guide=hit sound=hit");
+      h3_inputs ma_swap = ma;
+      ma_swap.audio_refs = refs2_swap;
+      step("2-audio swapped", ma_swap, gma2, 1, 1, 2, "prompt=hit sheet=hit guide=hit sound=miss");
+      a2[50] += 0.05f;
+      step("2-audio ref2 edited", ma, gma2, 1, 1, 3, "prompt=hit sheet=hit guide=hit sound=miss");
+      h3_inputs ma3 = ma;
+      ma3.audio_ref_count = 3;
+      step("2-audio -> 3-audio", ma3, engine::geometry(ma3, ma_s), 2, 1, 4, "prompt=miss sheet=hit guide=hit sound=miss");
+    }
+
+    {
+      std::vector<std::uint8_t> aw_sh(std::size_t(64) * 64 * 3, 90), aw_gd(std::size_t(22) * 64 * 64 * 3, 40);
+      h3_inputs aw_in{};
+      aw_in.prompt = "auto-window test";
+      aw_in.sheet = aw_sh.data(), aw_in.sheet_width = 64, aw_in.sheet_height = 64;
+      aw_in.guide = aw_gd.data(), aw_in.guide_frames = 22, aw_in.guide_width = 64, aw_in.guide_height = 64, aw_in.guide_fps = 24.f;
+      aw_in.width = 64, aw_in.height = 64, aw_in.frames = 22;
+      engine::PackSettings aw_s;
+      aw_s.audio_mode = engine::AudioMode::none;
+      const engine::Geometry g_aw = engine::geometry(aw_in, aw_s);
+
+      engine::PromptCacheKey cur{};
+      Counts aw_counts;
+      engine::Encoders aw_enc = stand_ins(aw_counts);
+      auto base_prompt = std::move(aw_enc.prompt);
+      aw_enc.prompt = [&](const h3_inputs& in, const engine::Geometry& gm) {
+        engine::Prompt p = base_prompt(in, gm);
+        p.guide_blocks = cur.prompt_frames;
+        if (cur.capture_saliency) p.attn_l24 = {1.0f};
+        if (cur.use_gazes) p.tags.push_back(0);
+        return p;
+      };
+      engine::Cache aw_cache("encoders-v1", std::move(aw_enc));
+      const engine::PromptCacheKey states[] = {
+          {13, false, false}, {0, false, false}, {0, true, false}, {0, false, true},
+          {0, true, true},    {21, false, false}, {13, true, false}, {13, false, true},
+      };
+      int want_prompts = 0;
+      for (const engine::PromptCacheKey& st : states) {
+        cur = st;
+        const auto r1 = aw_cache.refresh(aw_in, g_aw, false, nullptr, st);
+        ++want_prompts;
+        check::require(!r1.is_hit && aw_counts.prompt == want_prompts && aw_counts.sheet == 1 && aw_counts.guide == 1 &&
+                           r1.encoded.prompt.guide_blocks == st.prompt_frames &&
+                           (!r1.encoded.prompt.attn_l24.empty()) == st.capture_saliency,
+                       "changing prompt cache key must bust only prompt while keeping sheet/guide cached");
+        const auto r2 = aw_cache.refresh(aw_in, g_aw, false, nullptr, st);
+        check::require(r2.is_hit && aw_counts.prompt == want_prompts, "repeating identical prompt cache key must hit");
+      }
     }
 
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));

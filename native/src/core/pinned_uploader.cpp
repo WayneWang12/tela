@@ -72,7 +72,7 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
 PinnedUploader::~PinnedUploader() noexcept { release(); }
 
 bool PinnedUploader::ensure_gpu() {
-  if (gpu_init_attempted_) return ready_;
+  if (gpu_init_attempted_) return ready_.load(std::memory_order_acquire);
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
   auto fail = [&](const char* reason, bool clear) {
@@ -93,7 +93,7 @@ bool PinnedUploader::ensure_gpu() {
   } catch (const std::exception&) {
     return fail("pinned_alloc_failed", true);
   }
-  ready_ = true;
+  ready_.store(true, std::memory_order_release);
   return true;
 }
 
@@ -211,6 +211,7 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     upload(dst_dev, copy.host, copy.bytes, stream);
     return;
   }
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const auto offset = copy.file->offset_of(copy.host, copy.bytes);
   if (!offset) throw std::invalid_argument("upload_streamed: source outside checkpoint");
   if (ensure_gpu()) {
@@ -243,6 +244,7 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
 }
 
 void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
   if (!ensure_gpu()) {
@@ -305,27 +307,83 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
       continue;
     }
 
-    std::size_t span_start = 0, span_end = 0;
-    const std::size_t j = coalesce_span(copies, order, i, slot_bytes_, span_start, span_end);
-    const std::size_t span_bytes = span_end - span_start;
-    const os::MappedFile* file = first.src.file;
-    const FilePlan plan = plan_read(file, span_start, span_bytes);
     std::byte* slot_buf = acquire_slot();
-    const std::size_t base_off = fill_from_file(slot_buf, file, span_start, span_bytes, plan);
+    std::size_t used = 0;
     bool queued = false;
     try {
-      for (std::size_t k = i; k < j; ++k) {
-        const DevCopy& item = copies[order[k]];
-        CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + (item.src.offset_bytes - base_off), item.src.bytes,
-                                   cudaMemcpyHostToDevice, stream));
-        queued = true;
+      while (i < order.size()) {
+        const DevCopy& cur = copies[order[i]];
+        if (!cur.src.file || cur.src.bytes > slot_bytes_) break;
+        std::size_t span_start = 0, span_end = 0;
+        const std::size_t j = coalesce_span(copies, order, i, slot_bytes_, span_start, span_end);
+        const std::size_t span_bytes = span_end - span_start;
+        const FilePlan plan = plan_read(cur.src.file, span_start, span_bytes);
+        const std::size_t align = (plan.kind == JobKind::read_direct) ? plan.align : std::size_t(16);
+        const std::size_t aligned_used = round_up(used, align);
+        const std::size_t read_len =
+            (plan.kind == JobKind::read_direct)
+                ? round_up((span_start - (span_start & ~(plan.align - 1))) + span_bytes, plan.align)
+                : span_bytes;
+        if (queued && aligned_used + read_len > slot_bytes_) break;
+        const std::size_t base_off = fill_from_file(slot_buf + aligned_used, cur.src.file, span_start, span_bytes, plan);
+        for (std::size_t k = i; k < j; ++k) {
+          const DevCopy& item = copies[order[k]];
+          CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used + (item.src.offset_bytes - base_off),
+                                     item.src.bytes, cudaMemcpyHostToDevice, stream));
+          queued = true;
+        }
+        used = aligned_used + read_len;
+        i = j;
       }
     } catch (...) {
       if (queued) record_or_sync_slot(stream);
       throw;
     }
-    submit_slot(stream);
-    i = j;
+    if (queued) submit_slot(stream);
+  }
+}
+
+void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t bytes, cudaStream_t stream) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  if (bytes == 0) return;
+  if (!dst_host || !src_dev) throw std::invalid_argument("PinnedUploader::download: null pointer");
+  if (!ensure_gpu()) {
+    CUDA_CHECK(cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_setup(stream);
+    return;
+  }
+  drain_locked();
+  auto* dst = static_cast<std::byte*>(dst_host);
+  const auto* src = static_cast<const std::byte*>(src_dev);
+  struct PendingD2h {
+    std::byte* dst = nullptr;
+    std::size_t bytes = 0;
+  };
+  PendingD2h pending[2]{};
+  auto flush_slot = [&](int s) {
+    if (!in_flight_[s]) return;
+    done_[s].sync();
+    in_flight_[s] = false;
+    if (pending[s].bytes > 0) {
+      run_copy(pending[s].dst, buf_[s]->data(), pending[s].bytes);
+      pending[s] = {};
+    }
+  };
+  try {
+    for (std::size_t off = 0; off < bytes;) {
+      const int s = slot_;
+      flush_slot(s);
+      const std::size_t chunk = std::min(slot_bytes_, bytes - off);
+      CUDA_CHECK(cudaMemcpyAsync(buf_[s]->data(), src + off, chunk, cudaMemcpyDeviceToHost, stream));
+      pending[s] = {dst + off, chunk};
+      submit_slot(stream);
+      off += chunk;
+    }
+    flush_slot(slot_);
+    flush_slot(slot_ ^ 1);
+  } catch (...) {
+    drain_locked();
+    throw;
   }
 }
 
@@ -336,6 +394,7 @@ void PinnedUploader::read_host(void* dst_host, const ByteSource& src) {
 }
 
 void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
   for (std::size_t i = 0; i < order.size();) {
@@ -383,13 +442,18 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
   }
 }
 
-void PinnedUploader::drain() noexcept {
+void PinnedUploader::drain_locked() noexcept {
   for (int i = 0; i < 2; ++i) {
     if (in_flight_[i] && done_[i]) {
       done_[i].sync_nothrow();
       in_flight_[i] = false;
     }
   }
+}
+
+void PinnedUploader::drain() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  drain_locked();
 }
 
 void PinnedUploader::run_slice(const Job& j, int tid, int nthreads) {
@@ -466,17 +530,22 @@ void PinnedUploader::worker_loop(int tid) {
 }
 
 void PinnedUploader::clear_gpu_buffers() noexcept {
-  drain();
+  drain_locked();
   for (int i = 0; i < 2; ++i) {
     done_[i].reset();
     buf_[i].reset();
   }
-  ready_ = false;
+  ready_.store(false, std::memory_order_release);
+}
+
+void PinnedUploader::release_gpu_locked() noexcept {
+  clear_gpu_buffers();
+  gpu_init_attempted_ = false;
 }
 
 void PinnedUploader::release_gpu() noexcept {
-  clear_gpu_buffers();
-  gpu_init_attempted_ = false;
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  release_gpu_locked();
 }
 
 void PinnedUploader::stop_workers() noexcept {
@@ -490,8 +559,8 @@ void PinnedUploader::stop_workers() noexcept {
   workers_.clear();
 }
 
-void PinnedUploader::release_staging() noexcept {
-  release_gpu();
+void PinnedUploader::release_staging_locked() noexcept {
+  release_gpu_locked();
   if (host_bounce_) {
     os::free_host(host_bounce_, host_bounce_alloc_bytes_);
     host_bounce_ = nullptr;
@@ -499,9 +568,15 @@ void PinnedUploader::release_staging() noexcept {
   }
 }
 
+void PinnedUploader::release_staging() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  release_staging_locked();
+}
+
 void PinnedUploader::release() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   stop_workers();
-  release_staging();
+  release_staging_locked();
 }
 
 }

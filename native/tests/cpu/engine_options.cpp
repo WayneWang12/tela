@@ -531,11 +531,12 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 4u, "h3_abi_version == 4");
+        require(h3_abi_version() == 5u, "h3_abi_version == 5");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
         require(h3_video_bytes() == sizeof(h3_video), "h3_video_bytes");
+        require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes");
         require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes");
         require(h3_progress_event_bytes() == sizeof(h3_progress_event), "h3_progress_event_bytes");
         require(h3_free_vram(nullptr) == 1, "h3_free_vram(NULL) fails cleanly");
@@ -546,6 +547,10 @@ int main() {
                 "Round 10 cfg/prompt-neg/sampler/dwd-adapter parse");
         require(parse({"sampler=piflow"}).sampler_name == "piflow", "sampler=piflow");
         require(parse({"sampler=LCM"}).sampler_name == "lcm", "sampler=LCM");
+        for (const char* name : {"er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
+          const model::Options parsed = parse({std::string("sampler=") + name});
+          require(parsed.sampler_name == name && parsed.has_explicit_sampler, std::string("sampler=") + name);
+        }
         require(parse({"cfg=0", "dwd-adapter=none"}, r10).cfg_scale == 0.f &&
                     parse({"dwd-adapter=none"}, r10).dwd_adapter.empty(),
                 "cfg=0 and dwd-adapter=none clear cleanly");
@@ -564,39 +569,67 @@ int main() {
         const fs::path fake_models = scratch / "models";
         fs::create_directories(fake_models / "diffusion_models");
         std::ofstream(fake_models / "diffusion_models/unrelated.safetensors") << "x";
-        std::ofstream(fake_models / "diffusion_models/Minimax-h3_v1.3_int8.safetensors") << "x";
-        require(model::find_default_checkpoint(fake_models).filename() == "Minimax-h3_v1.3_int8.safetensors",
-                "find_default_checkpoint finds H3 INT8");
+        std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-bf16.safetensors") << "x";
+        require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-bf16.safetensors",
+                "find_default_checkpoint falls back to other H3 checkpoints");
         std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-w4a4.safetensors") << "x";
-        require(model::find_default_checkpoint(fake_models).filename() == "minimax-h3-ref2va-w4a4.safetensors",
-                "find_default_checkpoint prefers self-contained W4A4");
+        require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-w4a4.safetensors",
+                "find_default_checkpoint prefers int4/w4a4 over other checkpoints");
         std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-nvfp4.safetensors") << "x";
         require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-w4a4.safetensors",
                 "find_default_checkpoint skips NVFP4 outside Blackwell");
         require(model::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
-                "find_default_checkpoint prefers NVFP4 on Blackwell");
+                "find_default_checkpoint prefers NVFP4 over int4 on Blackwell");
+        std::ofstream(fake_models / "diffusion_models/Minimax-h3_v1.3_int8.safetensors") << "x";
+        require(model::find_default_checkpoint(fake_models, false).filename() == "Minimax-h3_v1.3_int8.safetensors",
+                "find_default_checkpoint prefers INT8 over w4a4/nvfp4");
+        require(model::find_default_checkpoint(fake_models, true).filename() == "Minimax-h3_v1.3_int8.safetensors",
+                "find_default_checkpoint prefers INT8 first on Blackwell too");
+        const std::string_view os_on[] = {"one-shot=on"};
+        const std::string_view os_off[] = {"oneshot=off"};
+        require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
+        require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";
         dr.cc = 89;
         dr.support_status = "supported";
+        dr.cuda_toolkit = "13.4";
+        dr.l2_hints = true;
         dr.vram_free_bytes = 22ull << 30;
         dr.vram_total_bytes = 24ull << 30;
         dr.cache_dir = "/cache/w4a4";
         dr.cache_writable = true;
         dr.cache_keys = {{"e38f4820c0320894", "", "W4A4", 10ull << 30}};
         const std::string doc_plain = cli::format_doctor_text(dr, false);
-        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
-                "doctor plain text has no ANSI");
+        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos &&
+                    doc_plain.find("CUDA 13.4 | l2_hints=on") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
+                "doctor plain text has no ANSI and reports build info");
         const std::string doc_col = cli::format_doctor_text(dr, true);
         require(doc_col.find("sfumato \xc2\xb7 tela doctor") != std::string::npos && doc_col.find("238;75;43") == std::string::npos,
                 "doctor coloured text is monochrome Sfumato with zero cinnabar");
+        const auto dj_on = cli::doctor::to_json(dr);
+        require(dj_on["build"]["cuda_toolkit"] == "13.4" && dj_on["build"]["l2_hints"] == true &&
+                    !dj_on["build"].contains("l2_hints_reason"),
+                "doctor json reports l2_hints=true cleanly");
+
+        cli::DoctorReport dr_off = dr;
+        dr_off.cuda_toolkit = cli::format_cuda_version(12080);
+        dr_off.l2_hints = false;
+        dr_off.l2_hints_reason = cli::l2_hints_off_reason(12080, dr_off.cuda_toolkit);
+        const std::string doc_off = cli::format_doctor_text(dr_off, false);
+        require(doc_off.find("CUDA 12.8 | l2_hints=off (built with CUDA 12.8, needs 13.4+)") != std::string::npos,
+                "doctor off text reports exact toolkit reason: " + doc_off);
+        const auto dj_off = cli::doctor::to_json(dr_off);
+        require(dj_off["build"]["cuda_toolkit"] == "12.8" && dj_off["build"]["l2_hints"] == false &&
+                    dj_off["build"]["l2_hints_reason"] == "built with CUDA 12.8, needs 13.4+",
+                "doctor json reports l2_hints=false reason");
       }
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v4)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v5)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&
@@ -974,9 +1007,15 @@ int main() {
                     (parse({"pins=12 184"}).pack.pins == std::vector<int>{12, 184}) &&
                     !parse({"pins=0"}).pack.is_remake,
                 "empty/space pins parse and --pins does not silently toggle remake");
+        require((parse({"pins=none,0"}).pack.pins == std::vector<int>{-1, 0}) &&
+                    (parse({"pins=0,none"}).pack.pins == std::vector<int>{0, -1}) &&
+                    (parse({"pins=OFF, 12"}).pack.pins == std::vector<int>{-1, 12}) &&
+                    (parse({"pins=-,x,7"}).pack.pins == std::vector<int>{-1, -1, 7}),
+                "per-entry none/off/-/x leave that --ref unpinned while a bare none still clears every pin");
         expect_rejected("remake=maybe", "remake");
         expect_rejected("pins=-1", "pins");
         expect_rejected("pins=abc", "pins");
+        expect_rejected("pins=none,-2", "pins");
         expect_rejected("keyframe-until=-0.1", "keyframe-until");
         expect_rejected("keyframe-until=1.5", "keyframe-until");
         require(hlp_kf.output.find("--remake") != std::string::npos &&
@@ -1000,6 +1039,25 @@ int main() {
                                    "gpu-limit=101", "gpu-limit=101%", "gpu-limit=%", "gpu-limit=60%%",
                                    "gpu-limit=off%", "gpu-limit=on", "gpu-limit=bogus"})
           expect_rejected(bad_gl, "gpu-limit");
+
+        const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";
+        const fs::path shots_file = scratch / "multi_audio_shots.json";
+        std::ofstream(aud_a) << "stub";
+        std::ofstream(aud_b) << "stub";
+        std::ofstream(shots_file) << R"([{"prompt":"<Audio 1> <Audio 2>","ref":[")"
+                                  << aud_a.generic_string() << R"(",")" << aud_b.generic_string() << R"("]}])";
+        const std::string out_mp4 = (scratch / "out.mp4").string();
+        for (const auto& [args, want] : std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>>{
+                 {{"render", "--ref", aud_a.string(), "--ref", "/no/such/voice2.wav", "--prompt", "hi", "-o", out_mp4},
+                  {"no such audio", "voice2.wav"}},
+                 {{"render", "--ref", aud_a.string(), "--ref", aud_b.string(), "--audio", "forced", "--prompt", "hi", "-o", out_mp4},
+                  {"forced audio", "2 audio refs", "--audio generate"}},
+                 {{"render", "--ref", aud_a.string(), "--ref", aud_b.string(), "--ref", aud_a.string(), "--audio", "forced", "--prompt", "hi", "-o", out_mp4},
+                  {"forced audio", "3 audio refs", "--audio generate"}},
+                 {{"render", "--shots", "@" + shots_file.string(), "--audio", "forced", "-o", out_mp4},
+                  {"forced audio", "2 audio refs", "--audio generate"}},
+             })
+          expect_cli(h3_bin, args, want);
       }
       cleanup();
     } catch (...) {

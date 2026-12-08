@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "engine/media.h"
+#include "gpu/profile.h"
 
 #include <cuda_runtime.h>
 
@@ -22,18 +23,6 @@ namespace h3::engine {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::string short_gpu_name(int device) {
-  cudaDeviceProp props{};
-  CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-  return parse::clean_gpu_name(props.name);
-}
-
-bool has_fp4_device(int device) noexcept {
-  cudaDeviceProp prop{};
-  return cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-         (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
-}
 
 Options parse_with_auto_preset(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
   if (count < 0 || (count > 0 && !pairs))
@@ -58,14 +47,25 @@ Options parse_with_auto_preset(const char* const* pairs, int count, const Option
     if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty())
       auto_preset = "preset=" + p.string();
   }
-  std::vector<std::string_view> view;
-  view.reserve(std::size_t(count) + 1);
-  for (int i = 0; i < count; ++i) {
-    if (i == scan_from && !auto_preset.empty()) view.emplace_back(auto_preset);
-    view.emplace_back(pairs[i]);
+  std::vector<std::string_view> head;
+  head.reserve(std::size_t(scan_from));
+  for (int i = 0; i < scan_from; ++i) head.emplace_back(pairs[i]);
+  std::vector<std::string_view> tail;
+  tail.reserve(std::size_t(count - scan_from));
+  for (int i = scan_from; i < count; ++i) tail.emplace_back(pairs[i]);
+
+  Options parsed = base;
+  if ((count > 0 || !auto_preset.empty()) && !parsed.history.empty())
+    parsed.history.push_back({OptionEvent::Kind::call_break, {}});
+  bool has_loras = false;
+  apply_pairs(parsed, head, has_loras);
+  if (!auto_preset.empty()) {
+    const std::string_view preset_sv(auto_preset);
+    apply_pairs(parsed, std::span(&preset_sv, 1), has_loras);
+    parsed.auto_preset_lora_count = parsed.loras.size();
+    parsed.auto_preset_extra_count = parsed.extra.size();
   }
-  if (scan_from == count && !auto_preset.empty()) view.emplace_back(auto_preset);
-  Options parsed = parse(view, base);
+  apply_pairs(parsed, tail, has_loras);
   apply_env_defaults(parsed);
   return parsed;
 }
@@ -75,7 +75,7 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
   if (!opts.checkpoint.empty()) {
     return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
   }
-  const bool fp4 = has_fp4_device(opts.device);
+  const bool fp4 = gpu::has_fp4_device(opts.device);
   if (prefer_family && prefer_family->find_default_ckpt) {
     if (const fs::path p = prefer_family->find_default_ckpt(roots, fp4); !p.empty()) return p;
   }
@@ -84,6 +84,15 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
     if (const fs::path p = f.find_default_ckpt(roots, fp4); !p.empty()) return p;
   }
   throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
+}
+
+void sync_resolved_checkpoint(Options& opts, const fs::path& raw_ckpt) {
+  if (opts.checkpoint.empty() || opts.checkpoint == raw_ckpt) return;
+  const std::string resolved = "checkpoint=" + opts.checkpoint.string();
+  if (raw_ckpt.empty()) { opts.history.push_back({OptionEvent::Kind::pair, resolved}); return; }
+  const std::string raw = "checkpoint=" + raw_ckpt.string();
+  for (std::size_t i = opts.history.size(); i-- > 0 && opts.history[i].kind != OptionEvent::Kind::call_break;)
+    if (opts.history[i].kind == OptionEvent::Kind::pair && opts.history[i].text == raw) opts.history[i].text = resolved;
 }
 
 void select_device(int device) {
@@ -97,16 +106,14 @@ void recreate_stream_on_device(h3_engine& e, int to_device) {
     e.stream = nullptr;
   }
   select_device(to_device);
-  e.gpu_name = short_gpu_name(to_device);
+  e.gpu_name = gpu::device_name(to_device);
   CUDA_CHECK(cudaStreamCreate(&e.stream));
 }
 
 void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
   if (!pipe || !stream) return;
-  try {
-    pipe->free_vram(stream);
-    gpu::sync_setup(stream);
-  } catch (...) {}
+  pipe->release_vram(stream);
+  gpu::drain_teardown(stream);
 }
 
 void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
@@ -213,7 +220,9 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
   try {
+    const fs::path raw_ckpt = next.checkpoint;
     next.checkpoint = resolve_checkpoint(next, e.family);
+    sync_resolved_checkpoint(next, raw_ckpt);
     check_file(next.checkpoint, "checkpoint");
   } catch (...) {
     if (!e.family) rethrow_if_extra_invalid(next);

@@ -9,6 +9,7 @@
 #include "core/ring.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
+#include "kernels/attn/spark/reblock.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -50,7 +51,7 @@ using parse::fail;
 using parse::number;
 
 constexpr int k_spark_min_sparse_rows = 17 * attn::tile;
-constexpr int k_spark_max_sparse_rows = 16 * 8192;
+constexpr int k_spark_max_sparse_rows = attn::spark_max_sparse_rows;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {
@@ -193,7 +194,7 @@ void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout,
   if (!ref_cache_active(settings, layout) || !resources.cache || resources.cache->host_bytes() == 0) return;
   const int reusable = layout.rows - reusable_begin(layout);
   const int ref_pct = int(std::lround(100.0 * double(reusable) / std::max(1, layout.rows)));
-  perf::state().ref_cache = {.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct};
+  perf::state().set_ref_cache({.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct});
 }
 
 int reuse_max_blocks(const Settings& settings, int blocks) {
@@ -242,6 +243,8 @@ attn::Rows decide_rows(const Settings& settings, const Position& at) {
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, int consec_skips, float last_audio_rel_l1, bool check_audio) {
   if (steps < 5) return false;
+  if (settings.reuse_blocks != 0 && step == settings.reuse_anchor) return false;
+  if (ref_cache_is_full_step(settings, step, steps)) return false;
   if (steps >= 12) {
     const int warmup = int(std::lround(0.24 * steps)), cooldown = int(std::lround(0.20 * steps));
     if (step < warmup || step >= steps - cooldown || consec_skips >= 2 || !have_metric) return false;

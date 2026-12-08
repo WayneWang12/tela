@@ -20,9 +20,6 @@ struct DwdCapture {
 void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
                            const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream);
 
-void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
-                cudaStream_t stream);
-
 struct PinSpan {
   int begin = 0;
   int end = 0;
@@ -49,6 +46,8 @@ struct ContextWindow {
   PinSpan pin_video;
   PinSpan pin_audio;
 };
+
+plan::Settings windowed_attention(plan::Settings attention) noexcept;
 
 Request make_window_request(const Request& base, const ContextWindow& win);
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);

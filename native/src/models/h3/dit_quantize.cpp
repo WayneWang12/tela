@@ -35,6 +35,7 @@ constexpr std::array<std::string_view, 2> k_h3_roots = {detail::root, ""};
 constexpr int k_nvfp4_cache_schema_version = 4;
 constexpr std::string_view k_nvfp4_calib_name = linear::nvfp4::k_calib_name_v2;
 constexpr std::string_view k_nvfp4_hess_calib_name = "hessian_nvfp4_schur_r32";
+constexpr std::size_t k_fold_gemm_scratch_bytes = std::size_t(64) << 20;
 
 quant::ActScalesSpec h3_act_scales_spec(bool is_image_model) noexcept {
   if (is_image_model) {
@@ -474,7 +475,11 @@ struct CalibSession {
                     std::size_t factor_bytes) {
     l.values = static_cast<float*>(scratch.alloc(value_bytes));
     l.stage = scratch.alloc(stage_bytes);
-    if (factor_bytes > 0) l.factors = scratch.alloc(factor_bytes);
+    if (factor_bytes > 0) {
+      l.factors = scratch.alloc(factor_bytes);
+      l.fold_scratch = scratch.alloc(k_fold_gemm_scratch_bytes, 256);
+      l.fold_scratch_bytes = k_fold_gemm_scratch_bytes;
+    }
     d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(bounds.max_cols) * sizeof(bf16), 256));
     stage.alloc(scratch);
     if (hess_eng) {
@@ -601,7 +606,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
                     const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
                     std::span<const quant::LinearSpec> specs, std::span<const LayerPayload> views,
                     std::size_t effective_budget_bytes, Clock::time_point t_load_start, std::string_view label,
-                    std::string_view cache_key) {
+                    std::string_view cache_key, std::size_t expected_branch_bytes, std::size_t branch_non_block_bytes) {
   StagingBufs stage;
   for (const LayerPayload& v : views) {
     stage.ws_bytes = std::max(stage.ws_bytes, v.scale.size());
@@ -648,9 +653,19 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
       },
       [&](int i) {
         report_progress(opts.on_calibrate, cfg.tag, "loading", i + 1, block_count, t_load_start, progress_label, false);
-      });
+      },
+      false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
+  const os::HostMemInfo mem = os::host_mem_info();
+  const bool drop_page_cache =
+      mem.total_bytes > 0 &&
+      (mem.total_bytes < (std::size_t(48) << 30) ||
+       mem.effective_available_bytes() < src_file.total_bytes() + (std::size_t(16) << 30));
+  if (model.heap.borrowed_bytes() == 0 && drop_page_cache) {
+    src_file.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
+  }
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gb = double(std::filesystem::file_size(src_path)) / 1e9;
   log_load_summary(cfg, label, src_path, cache_key, views, gb, secs, resident);
@@ -686,6 +701,17 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
   const std::vector<lora::Linear> linears = model::linears();
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, true);
+  const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
+  const PddConfig pdd = detail::detect_pdd_config(file, l);
+  const auto basis_src = resolve_folded_basis(file, checkpoint, stack, pdd.steps, has_audio);
+  basis::ExportData basis_export;
+  if (basis_src) {
+    const auto streams = basis_streams(has_audio);
+    basis::validate_streams(*basis_src->file, basis_src->path, streams, basis_src->strength);
+    const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
+    basis_export = basis::prepare_export(*basis_src->file, basis_src->path, active, basis_src->strength, detail::root);
+    prefix.specs.insert(prefix.specs.end(), basis_export.specs.begin(), basis_export.specs.end());
+  }
   const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path = quant::resolve_act_scales(
       opts.act_scales, checkpoint, h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr, model_roots);
@@ -697,6 +723,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
+  meta.insert(meta.end(), basis_export.metadata.begin(), basis_export.metadata.end());
   SafetensorsStreamWriter writer(out_path, prefix.specs, meta);
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, false);
@@ -709,6 +736,8 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   session.bind_scratch(l, scratch, prefix.max_value_bytes, prefix.max_stage_bytes, prefix.max_factor_bytes);
   void* d_out = max_out_bytes > 0 ? scratch.alloc(max_out_bytes, 256) : nullptr;
   detail::write_export_prefix(l, linears, prefix, d_out, writer);
+  for (const std::vector<std::byte>& payload : basis_export.payloads)
+    writer.write_host(payload.data(), payload.size());
 
   const std::string label = out_path.filename().string();
   const std::string_view verb = (!cfg.is_nvfp4() && cfg.use_hess) ? "exporting Full-Hessian" : "exporting";
@@ -892,17 +921,18 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
                           const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
                           std::size_t blk_value_bytes, std::size_t blk_stage_bytes, std::size_t blk_factor_bytes,
-                          Clock::time_point t_load_start) {
+                          Clock::time_point t_load_start,
+                          std::size_t expected_branch_bytes, std::size_t branch_non_block_bytes) {
   QuantConfig cfg = QuantConfig::make(format, opts);
   const auto specs = build_block_specs(linears, cfg);
   if (self_contained) {
     const auto views = inspect_layers(cfg, l.file, checkpoint, specs);
     return load_from_views(cfg, model, l, l.file, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
-                           cfg.is_nvfp4() ? "loaded" : "self-contained", {});
+                           cfg.is_nvfp4() ? "loaded" : "self-contained", {}, expected_branch_bytes, branch_non_block_bytes);
   }
 
   const auto t_cal = Clock::now();
-  const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
+  const bool is_image_model = !model.weights.has_audio && model.weights.head.pdd_steps > 1;
   const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path =
       quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model), nullptr, model_roots);
@@ -911,7 +941,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
 
   if (auto hit = try_open_cache(cfg, cache, specs); hit) {
     return load_from_views(cfg, model, l, hit->file, cache.path, scratch, opts, specs, hit->views, effective_budget_bytes,
-                           t_load_start, "cache hit", cache.key);
+                           t_load_start, "cache hit", cache.key, expected_branch_bytes, branch_non_block_bytes);
   }
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, true);
@@ -919,9 +949,10 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   append_layer_specs(cfg, specs, file_specs);
   SafetensorsStreamWriter writer(cache.path, file_specs, build_metadata(cfg, false, act_scales_path, cache.schema_tag));
 
+  const std::size_t fold_gemm_bytes = blk_factor_bytes > 0 ? k_fold_gemm_scratch_bytes : 0;
   const int resident = detail::load_dit_blocks(
       model, l, scratch, effective_budget_bytes,
-      session.scratch_bytes(blk_value_bytes + blk_stage_bytes + blk_factor_bytes),
+      session.scratch_bytes(blk_value_bytes + blk_stage_bytes + blk_factor_bytes + fold_gemm_bytes),
       [&](int i, int j) {
         const quant::LinearSpec& sp = specs[std::size_t(i) * 4 + j];
         return layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true);
@@ -937,7 +968,8 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
       },
       [&](int i) {
         report_progress(opts.on_calibrate, cfg.tag, "calibrating", i + 1, block_count, t_cal, cache.key, true);
-      });
+      },
+      false, false, expected_branch_bytes, branch_non_block_bytes);
 
   writer.finish();
   detail::drain_uploader(l);

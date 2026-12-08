@@ -238,12 +238,15 @@ struct Picture {
   const std::uint8_t* rgb = nullptr;
   int h = 0, w = 0;
   std::vector<std::uint8_t> vision_keep;
+  int label_index = 0;
 };
 
 struct Video {
   std::vector<Picture> frames;
   bool has_soundtrack = false;
   std::vector<std::uint8_t> vision_keep;
+  int label_index = 0;
+  int audio_label_index = 0;
 };
 
 struct Clip {
@@ -308,7 +311,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
                                 std::size_t vram_budget = 0, bool save_prefix = true,
                                 const Config& cfg = Config::qwen3vl_32b());
 
-std::vector<__nv_bfloat16> encode_tokens(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
+std::vector<__nv_bfloat16> encode(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
 
 // Encodes one batch and returns a stack of tapped hidden states instead of the final ones:
 // `[rows * taps, hidden]`, all of a token's tapped layers together, then the next token's. That is
@@ -317,13 +320,13 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& encoder, const TokenBatch& bat
 // `hidden_state_indices` follows the reference's own `hidden_states` numbering, where 0 is the
 // embedding output and `i` is the input to layer `i` -- so the states a checkpoint's tap list names
 // go in verbatim, with no off-by-one to get wrong. The final normed state is not a tap; ask for it
-// with `encode_tokens`.
+// with `encode`.
 std::vector<__nv_bfloat16> encode_taps(Encoder& encoder, const TokenBatch& batch,
                                        std::span<const int> hidden_state_indices, cudaStream_t stream);
 
-Batch encode_multimodal(Encoder& encoder, const Tokens& head_tokens, std::span<const Picture> sheets,
-                        std::span<const Tokens> clip_tokens, std::span<const Clip> clips,
-                        std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true);
+Batch encode(Encoder& encoder, const Tokens& head_tokens, std::span<const Picture> sheets,
+             std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
+             cudaStream_t stream, bool save_prefix = true);
 
 struct Rows {
   int rows = 0;

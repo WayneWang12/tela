@@ -22,6 +22,7 @@
 #include "models/h3/hessian_h3.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
+#include "models/common/vram.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
@@ -73,12 +74,6 @@ struct ScopeGuard {
 
 std::string meta_quant_name(const gpu::Precision& p) {
   return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
-}
-
-std::string short_gpu_name(int device) {
-  cudaDeviceProp props{};
-  CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-  return parse::clean_gpu_name(props.name);
 }
 
 bool same_file_path(const fs::path& a, const fs::path& b) {
@@ -173,20 +168,38 @@ bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
          (next_stage_bytes > limit || pinned > limit - next_stage_bytes);
 }
 
-void clear_branches(model::Model& m) noexcept {
-  m.graph_cache.reset();
-  m.weights.branch_factors.clear();
-  for (model::Block& blk : m.weights.blocks) blk.branch = {};
-  for (model::RefinerBlock& blk : m.weights.refiner) blk.branch = {};
-  m.weights.condition_branch = {};
-  m.branch_heap.release_va();
+void check_inpaint_options(const model::Options& opts) {
+  if (opts.canvas.empty()) {
+    if (!opts.mask.empty() || opts.pack.is_facefix)
+      throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
+    if (opts.pack.denoise < 1.f - 1e-6f)
+      throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+    return;
+  }
+  engine::check_file(opts.canvas, "canvas");
+  if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
+  if (opts.pack.is_facefix) {
+    if (opts.mask.empty())
+      throw std::runtime_error("inpaint: --facefix requires --mask <mask.png|mask.mp4>");
+    if (!opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty())
+      throw std::runtime_error("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins");
+  }
 }
 
-void check_h3_files(const model::Options& opts, bool check_ref_lora = false) {
+void check_h3_files(const model::Options& opts, bool check_render_inputs = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
-  if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
-  if (check_ref_lora && !opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+  if (!opts.dwd_adapter.empty()) {
+    engine::check_file(opts.dwd_adapter, "DWD adapter");
+    model::SolH3DWDHead::validate(opts.dwd_adapter);
+  }
+  if (!check_render_inputs) return;
+  if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+  if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
+  if (!opts.first_frame.empty()) engine::check_file(opts.first_frame, "first_frame");
+  if (!opts.last_frame.empty()) engine::check_file(opts.last_frame, "last_frame");
+  for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");
+  check_inpaint_options(opts);
 }
 
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
@@ -200,12 +213,12 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .on_calibrate = std::move(on_cal)};
 }
 
-void build_default_knots(model::Options& options) {
-  const char* source = "explicit --knots";
+void build_default_knots(model::Options& options, const char* head_source = nullptr) {
+  const char* source = head_source ? head_source : "explicit --knots";
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
       source = "--steps + --shift";
-      options.pack.knots = engine::piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
+      options.pack.knots = model::shifted_schedule(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
     } else if (options.steps > 0) {
       source = "--steps + --shift";
       options.pack.knots.reserve(std::size_t(options.steps) + 1);
@@ -232,9 +245,7 @@ void build_default_knots(model::Options& options) {
 model::Options resolve_h3_options(model::Options options) {
   engine::apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
-  cudaDeviceProp prop{};
-  const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
-                       (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
+  const bool has_fp4 = gpu::has_fp4_device(options.device);
   if (options.checkpoint.empty() && !options.pack.is_remake)
     options.checkpoint = model::find_default_checkpoint(roots, has_fp4);
   if (options.checkpoint.empty())
@@ -267,10 +278,31 @@ model::Options resolve_h3_options(model::Options options) {
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
   }
   for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
+  if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
+    bool user_has_basis = false;
+    for (std::size_t i = options.auto_preset_lora_count; i < options.loras.size(); ++i) {
+      if (options.loras[i].strength != 0.f && model::has_h3_basis_head(options.loras[i].path)) {
+        user_has_basis = true;
+        break;
+      }
+    }
+    if (user_has_basis) {
+      options.loras.erase(options.loras.begin(),
+                          options.loras.begin() + static_cast<std::ptrdiff_t>(options.auto_preset_lora_count));
+      if (!options.has_explicit_knots) options.pack.knots.clear();
+      options.auto_preset_lora_count = 0;
+      log("anyflow2", "replaced implicit default preset LoRA with AnyFlow 2.0 adapter");
+    }
+  }
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
+  if (options.codec_opsd.mode == engine::RefTokensMode::codec &&
+      (options.codec_opsd.lora.empty() || options.codec_opsd.lora_strength <= 0.f))
+    throw std::runtime_error(
+        "--ref-tokens codec needs the CodecOPSD :ref LoRA. Download it once: huggingface-cli download "
+        "HikariDawn/CodecOPSD-H3-Ref2VA codecopsd_minimax_h3_ref2va.safetensors --local-dir \"$TELA_MODELS/loras\" "
+        "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
-  build_default_knots(options);
   return options;
 }
 
@@ -323,7 +355,14 @@ void check_inputs(const h3_inputs& in) {
                                                     : "inputs: sheet " + std::to_string(i + 1) + " is missing or empty");
   }
   if (!in.prompt) throw std::runtime_error("inputs: the prompt is missing");
-  check_audio_fields(in.audio, in.audio_samples, in.audio_rate, in.audio_channels);
+  const std::vector<h3_audio_ref> audios = engine::input_audios(in);
+  for (std::size_t i = 0; i < audios.size(); ++i) {
+    const h3_audio_ref& a = audios[i];
+    if (!a.pcm || a.samples <= 0 || a.rate <= 0 || a.channels <= 0)
+      throw std::runtime_error(audios.size() == 1
+                                   ? "inputs: the audio has no samples, rate or channels"
+                                   : "inputs: audio ref " + std::to_string(i + 1) + " has no samples, rate or channels");
+  }
   if (!std::isfinite(in.cfg_scale) || in.cfg_scale < 0.f)
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
@@ -361,6 +400,7 @@ struct RenderState {
   std::vector<float> canvas_orig_mask;
   std::vector<std::uint8_t> canvas_render_rgb;
   std::vector<float> canvas_render_mask;
+  std::vector<float> canvas_audio;
   engine::Canvas encoded_canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
   int canvas_frames = 0, canvas_w = 0, canvas_h = 0;
@@ -382,6 +422,7 @@ struct ConditioningResult {
 
 void strip_audio(RenderState& s) {
   s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
+  s.eff.audio_refs = nullptr, s.eff.audio_ref_count = 0;
   if (s.eff.guide_count > 0 && s.eff.guides) {
     s.eff_guides.assign(s.eff.guides, s.eff.guides + s.eff.guide_count);
     for (h3_video& v : s.eff_guides)
@@ -530,11 +571,6 @@ class H3Pipeline final : public engine::Pipeline {
                  h3_progress_fn fn, void* ctx) override {
     const auto start = Clock::now();
     model::Options next = model::parse(common);
-    if (configured_ && !prev_checkpoint_.empty() && next.checkpoint != prev_checkpoint_ &&
-        next.pack.knots == prev_raw_knots_) {
-      next.pack.knots.clear();
-    }
-    const std::vector<float> next_raw_knots = next.pack.knots;
     next = resolve_h3_options(std::move(next));
 
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
@@ -542,6 +578,9 @@ class H3Pipeline final : public engine::Pipeline {
     const std::vector<lora::File> cur_eff =
         configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
                     : std::vector<lora::File>{};
+    const fs::path next_overlay = model::resolve_adapter_overlay(next);
+    check_h3_files(next);
+    model::validate_head_compat(next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
 
     const bool first_configure = !configured_;
     const bool device_changed = configured_ && (next.device != options_.device);
@@ -550,6 +589,10 @@ class H3Pipeline final : public engine::Pipeline {
         model::needs_weight_reload(is_ready_, options_, next, model_.profile.precision, profile.precision, cur_eff, next_eff);
     const bool is_rebranch = !first_configure &&
                              !same_loras(loras_with(next_eff, lora::Apply::branch), loras_with(cur_eff, lora::Apply::branch));
+    if (!is_reload && !is_rebranch && !model_.weights.has_audio && model_.weights.head.kind == model::HeadKind::pdd &&
+        !next.has_explicit_image_vae && next.image_vae == "auto") {
+      next.image_vae = options_.image_vae;
+    }
     const bool is_replan = first_configure || !(effective_attention(next) == effective_attention(options_));
     const bool is_recodecs = !first_configure && !same_codecs(next, options_);
     const bool is_preload_changed = !first_configure && (next.is_preload_codecs != options_.is_preload_codecs);
@@ -565,7 +608,7 @@ class H3Pipeline final : public engine::Pipeline {
     bool replaced_plan = false, started_rebranch = false;
 
     try {
-      gpu_name_ = short_gpu_name(next.device);
+      gpu_name_ = gpu::device_name(next.device);
       model_.profile = profile;
       if (device_changed) {
         release_resources(stream);
@@ -590,8 +633,27 @@ class H3Pipeline final : public engine::Pipeline {
           model::attach_branches(model_, stack, stream);
         }
         if (is_ref_lora_changed) load_ref_lora();
-        if (is_recache) cache_ = make_cache(stream);
       }
+      const char* head_src = model::apply_head_defaults(options_, model_.weights.head, model_.weights.has_audio);
+      build_default_knots(options_, head_src);
+      if (model_.weights.head.kind == model::HeadKind::pdd && is_reload) {
+        log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
+                               options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
+                               options_.sampler_name, options_.cfg_scale, options_.pack.megapixels,
+                               options_.pack.audio_mode == engine::AudioMode::none ? "none" : "on",
+                               options_.image_vae.empty() ? "off" : options_.image_vae.filename().string()));
+        if (!model_.weights.has_audio && options_.image_vae.empty() && !options_.has_explicit_image_vae) {
+          write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
+                     "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
+                     "(vae/minimax_h3_image_vae_fp16.safetensors)");
+        }
+      } else if (model_.weights.head.kind == model::HeadKind::horizon_basis && (is_reload || is_rebranch)) {
+        log("anyflow2", std::format("active config: steps={} sampler={} cfg={:.1f} shift={:g}/{:g} final_step={:g}",
+                                    options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
+                                    options_.sampler_name, options_.cfg_scale, options_.pack.shift_video,
+                                    options_.pack.shift_audio, model_.weights.head.default_final_step_scale));
+      }
+      if (is_reload || is_recache) cache_ = make_cache(stream);
       if (!is_recodecs && is_preload_changed) {
         if (codecs_) codecs_->configure(options_.vram_budget_bytes, options_.is_preload_codecs);
         else if (options_.is_preload_codecs) ensure_codecs();
@@ -599,8 +661,6 @@ class H3Pipeline final : public engine::Pipeline {
         ensure_codecs();
       }
       configured_ = true;
-      prev_checkpoint_ = common.checkpoint;
-      prev_raw_knots_ = next_raw_knots;
       if (first_configure && options_.preview != engine::PreviewMode::on && !fn)
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
@@ -611,7 +671,7 @@ class H3Pipeline final : public engine::Pipeline {
       if (is_reload || device_changed) {
         release_resources(stream);
       } else if (started_rebranch) {
-        clear_branches(model_);
+        model::clear_branches(model_, true);
         if (!loras_with(cur_eff, lora::Apply::branch).empty()) is_ready_ = false;
       }
       try {
@@ -637,16 +697,11 @@ class H3Pipeline final : public engine::Pipeline {
     s.eff = in;
     s.eff_pack = options_.pack;
     s.eff_attn = effective_attention(options_);
-    if (s.eff.frames == 0 && (model_.weights.pdd_steps > 1 || !model_.weights.has_audio)) s.eff.frames = 1;
+    if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
+    if (!model_.weights.has_audio && s.eff.frames > 1)
+      throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");
     if (s.eff.cfg_scale <= 0.f && options_.cfg_scale > 0.f) s.eff.cfg_scale = options_.cfg_scale;
     if (!s.eff.prompt_neg && !options_.prompt_neg.empty()) s.eff.prompt_neg = options_.prompt_neg.c_str();
-    const std::vector<h3_video> raw_guides = engine::input_guides(s.eff);
-    const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
-                                  (raw_guides.empty() && s.eff.audio != nullptr);
-    if (s.eff_pack.audio_mode == engine::AudioMode::forced && !options_.has_explicit_audio_mode && !s.eff_pack.is_remake) {
-      if (raw_guides.size() >= 2 || !has_single_audio) s.eff_pack.audio_mode = engine::AudioMode::generate;
-    }
-    if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
 
     if (fn) {
       s.relay.fn = fn, s.relay.ctx = ctx;
@@ -681,7 +736,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
 
     out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
-    if (model_.profile.residency == gpu::Residency::park) park_heaps(stream);
+    if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(stream);
 
     out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
     out.width = decoded.width, out.height = decoded.height;
@@ -726,6 +781,8 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::sync_setup(stream);
   }
 
+  void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
+
  private:
   void clear_model_state(bool release_va) noexcept {
     model_.graph_cache.reset();
@@ -745,6 +802,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void release_resources(cudaStream_t stream) noexcept {
+    stop_text_prefault();
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{};
     codecs_.reset();
@@ -752,13 +810,39 @@ class H3Pipeline final : public engine::Pipeline {
     is_ready_ = false;
   }
 
+  void stop_text_prefault() noexcept {
+    text_prefaulter_.stop();
+    prefault_text_.reset();
+  }
+
+  void start_text_prefault() {
+    stop_text_prefault();
+    if (options_.text_encoder.empty()) return;
+    std::error_code ec;
+    if (!fs::is_regular_file(options_.text_encoder, ec) || ec) return;
+    try {
+      Safetensors st(options_.text_encoder);
+      const std::size_t total = st.total_bytes();
+      const os::HostMemInfo mem = os::host_mem_info();
+      constexpr std::size_t k_headroom = std::size_t(4) << 30;
+      if (total == 0 || (mem.total_bytes > 0 && mem.effective_available_bytes() < total + k_headroom)) return;
+      std::vector<os::PrefaultRange> ranges;
+      ranges.reserve(st.shard_count());
+      for (std::size_t i = 0; i < st.shard_count(); ++i) {
+        const os::MappedFile& shard = st.shard(i);
+        if (!shard.empty() && !shard.is_cached(0, shard.size())) ranges.push_back({shard.data(), shard.size()});
+      }
+      if (ranges.empty()) return;
+      prefault_text_.emplace(std::move(st));
+      text_prefaulter_.start(std::move(ranges));
+    } catch (...) {
+      stop_text_prefault();
+    }
+  }
+
   std::size_t effective_budget_bytes() const {
-    std::size_t free_b = 0, total_b = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    const std::size_t hw = free_b + model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped();
-    constexpr std::size_t k_ctx_overhead = std::size_t(450) << 20;
-    if (options_.vram_budget_bytes == 0) return hw;
-    return std::min(hw, options_.vram_budget_bytes > k_ctx_overhead ? options_.vram_budget_bytes - k_ctx_overhead : 0);
+    const std::size_t owned = model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped();
+    return vram::usable_bytes(options_.device, owned, options_.vram_budget_bytes);
   }
 
   void release_dit_host_pins(cudaStream_t stream) {
@@ -827,6 +911,9 @@ class H3Pipeline final : public engine::Pipeline {
     return model_.weights.has_audio ? model::prompt_format::k_video_picture_label
                                     : model::prompt_format::k_image_picture_label;
   }
+  bool capture_saliency() const noexcept {
+    return active_prompt_frames_ == 0 && options_.codec_opsd.mode == engine::RefTokensMode::pcrg;
+  }
 
   engine::Codecs& ensure_codecs() {
     if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
@@ -850,12 +937,11 @@ class H3Pipeline final : public engine::Pipeline {
         .should_overlap = [this] { return codecs_ && codecs_->should_overlap_encode(); },
         .set_overlap = [this](bool active) { if (codecs_) codecs_->set_encode_overlap(active); },
         .prompt = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) {
-          const bool cap = (active_prompt_frames_ == 0) && (options_.codec_opsd.mode == engine::RefTokensMode::pcrg);
           engine::Geometry pg = g;
-          if (active_prompt_frames_ > 0 && pg.guides.size() == 1 && pg.guides[0].frames > active_prompt_frames_)
-            pg.guides[0].frames = active_prompt_frames_;
-          return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_, cap,
-                                               picture_label(), active_keyframes_);
+          if (active_prompt_frames_ > 0)
+            for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, active_prompt_frames_);
+          return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_,
+                                               capture_saliency(), picture_label(), active_keyframes_);
         },
         .sheets = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_sheets(in, g, model_.arena, cur_st()); },
         .guides = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_guides(in, g, model_.arena, cur_st()); },
@@ -902,24 +988,11 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (stream) gpu::sync_setup(stream);
     clear_model_state(false);
+    if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
-    model::apply_pdd_defaults(options_, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
-    if (model_.weights.pdd_steps > 1) {
-      log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
-                             options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
-                             options_.sampler_name, options_.cfg_scale, options_.pack.megapixels,
-                             options_.pack.audio_mode == engine::AudioMode::none ? "none" : "on",
-                             options_.image_vae.empty() ? "off" : options_.image_vae.filename().string()));
-      if (!model_.weights.has_audio && options_.image_vae.empty() && !options_.has_explicit_image_vae) {
-        write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
-                   "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
-                   "(vae/minimax_h3_image_vae_fp16.safetensors)");
-      }
-    }
     if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
     else model_.branch_heap.reset();
     load_ref_lora();
-    cache_ = make_cache(stream);
     is_ready_ = true;
   }
 
@@ -942,16 +1015,13 @@ class H3Pipeline final : public engine::Pipeline {
                                .total_blocks = model::block_count}));
   }
 
-  void prepare_canvas_inputs(RenderState& s) const {
+  void prepare_canvas_inputs(RenderState& s, engine::inpaint::CanvasMedia& cm) const {
     if (options_.canvas.empty()) {
-      if (!options_.mask.empty() || s.eff_pack.is_facefix)
-        throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
-      if (s.eff_pack.denoise < 1.f - 1e-6f)
-        throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+      check_inpaint_options(options_);
       return;
     }
     const int max_frames = s.eff.frames > 0 ? engine::round_up_frames(s.eff.frames) : 0;
-    const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(options_.canvas, max_frames);
+    cm = engine::inpaint::load_canvas(options_.canvas, max_frames);
     int full_frames = 1;
     if (s.eff.frames > 1) full_frames = engine::round_up_frames(s.eff.frames);
     else if (s.eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;
@@ -993,16 +1063,18 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::Prompt encode_extra_prompt(const RenderState& s, engine::Codecs& codecs, const ConditioningResult& cond,
-                                     const char* prompt_text, cudaStream_t stream) {
+                                     const char* prompt_text, cudaStream_t stream, int window_index = -1) {
     h3_inputs in = s.eff;
     in.prompt = prompt_text;
     engine::Geometry g = s.geometry;
-    if (s.wplan.is_windowed() && g.guides.size() == 1)
-      g.guides[0].frames = std::min(g.guides[0].frames, engine::window_pixel_frames(s.wplan.window_t));
+    if (s.wplan.is_windowed()) {
+      const int wf = engine::window_pixel_frames(s.wplan.window_t);
+      for (engine::GuideGeometry& gg : g.guides) gg.frames = std::min(gg.frames, wf);
+    }
     ensure_vram(stream, codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
     return codecs.encode_prompt(in, g, model_.arena, stream, options_.is_cache,
                                 (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false,
-                                picture_label(), active_keyframes_);
+                                picture_label(), active_keyframes_, window_index);
   }
 
   ConditioningResult encode_conditioning(RenderState& s, engine::Codecs& codecs, cudaStream_t stream,
@@ -1021,7 +1093,9 @@ class H3Pipeline final : public engine::Pipeline {
     active_gazes_ = (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr;
     active_keyframes_ = s.keyframes.empty() ? nullptr : &s.keyframes;
     active_prompt_frames_ = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
-    const engine::Cache::Result encoded = cache_.refresh(s.eff, s.geometry, !options_.is_cache, active_keyframes_);
+    const engine::Cache::Result encoded =
+        cache_.refresh(s.eff, s.geometry, !options_.is_cache, active_keyframes_,
+                       {active_prompt_frames_, active_gazes_ != nullptr, capture_saliency()});
     out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
     if (s.relay.fn) {
       s.relay.base.encode_ms = out.encode_ms;
@@ -1045,7 +1119,7 @@ class H3Pipeline final : public engine::Pipeline {
                                                     const ConditioningResult& cond, cudaStream_t stream,
                                                     engine::RenderResult& out) {
     std::vector<engine::Prompt> win_prompts;
-    if (cond.has_guide || !s.eff.prompt) return win_prompts;
+    if (!s.eff.prompt) return win_prompts;
     const std::string_view prompt_sv(s.eff.prompt);
     const engine::PromptBeats beats = engine::split_prompt_for_windows(prompt_sv, s.wplan, !options_.is_window_rope_global);
     const int n_win = int(s.wplan.windows.size());
@@ -1062,12 +1136,20 @@ class H3Pipeline final : public engine::Pipeline {
                    beats.beat_count > n_win ? "trailing beats will be dropped"
                                             : "last beat will repeat for remaining windows");
     }
-    if (beats.texts.size() != s.wplan.windows.size()) return win_prompts;
+    const bool has_beats = beats.texts.size() == s.wplan.windows.size();
+    const bool has_scoped_refs =
+        std::any_of(s.geometry.guides.begin(), s.geometry.guides.end(),
+                    [](const engine::GuideGeometry& gg) { return gg.window_mask != 0; }) ||
+        std::any_of(s.geometry.sheets.begin(), s.geometry.sheets.end(),
+                    [](const engine::SheetGeometry& sh) { return sh.window_mask != 0; });
+    if (!has_beats && !has_scoped_refs) return win_prompts;
 
     const auto sp_t0 = Clock::now();
-    win_prompts.reserve(beats.texts.size());
-    for (const std::string& wp_str : beats.texts)
-      win_prompts.push_back(encode_extra_prompt(s, codecs, cond, wp_str.c_str(), stream));
+    win_prompts.reserve(s.wplan.windows.size());
+    for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
+      const char* text = has_beats ? beats.texts[wi].c_str() : s.eff.prompt;
+      win_prompts.push_back(encode_extra_prompt(s, codecs, cond, text, stream, int(wi)));
+    }
     const double sp_ms = since_ms(sp_t0);
     s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
     log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
@@ -1107,6 +1189,13 @@ class H3Pipeline final : public engine::Pipeline {
       if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
       src_encoded = &*augmented;
     }
+    if (!s.geometry.standalone_audios.empty()) {
+      const char* mode_name = s.eff_pack.audio_mode == engine::AudioMode::generate
+                                  ? "generate"
+                                  : (s.eff_pack.audio_mode == engine::AudioMode::forced ? "forced" : "none");
+      log("audio_refs", std::format("count={} mode={} ref_t={}", s.geometry.standalone_audios.size(), mode_name,
+                                    s.geometry.total_ref_audio_t()));
+    }
     if (!s.wplan.is_windowed()) {
       model::Options pack_opts = options_;
       pack_opts.pack = s.eff_pack;
@@ -1142,10 +1231,9 @@ class H3Pipeline final : public engine::Pipeline {
       const bool is_int4 = model_.profile.precision.weights == linear::Format::int4 ||
                            model_.profile.precision.weights == linear::Format::nvfp4;
       std::fprintf(stderr,
-                   "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
+                   "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s). Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.%s\n",
                    need_gb, bud_gb, s.wplan.windows.size(), engine::window_pixel_frames(s.wplan.window_t),
                    blend_label.c_str(),
-                   cond.has_guide ? "" : " Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.",
                    is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
                            : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
     }
@@ -1186,7 +1274,10 @@ class H3Pipeline final : public engine::Pipeline {
         s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
       }
     }
-    prepare_canvas_inputs(s);
+    engine::inpaint::CanvasMedia cm;
+    prepare_canvas_inputs(s, cm);
+    engine::resolve_render_audio(s.eff, s.eff_pack, options_.has_explicit_audio_mode, s.canvas_audio, cm, s.canvas_frames);
+    if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
     if (!options_.refmods.empty()) {
       const bool allow_audio =
           model_.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none && s.eff.frames != 1;
@@ -1195,22 +1286,51 @@ class H3Pipeline final : public engine::Pipeline {
           s.refmod_blocks.begin(), s.refmod_blocks.end(),
           [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; }));
     }
-    if (!s.eff_pack.pins.empty()) s.keyframes.pinned = engine::input_sheets(s.eff);
+    if (!s.eff_pack.pins.empty()) {
+      const std::vector<h3_picture> sheets = engine::input_sheets(s.eff);
+      for (std::size_t i = 0; i < std::min(sheets.size(), s.eff_pack.pins.size()); ++i)
+        if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
+    }
     s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
     if (s.geometry.frames == 1) {
       s.eff_pack.audio_mode = engine::AudioMode::none;
       strip_audio(s);
     }
-    if (s.geometry.guides.size() > 1) {
-      if (options_.window_frames > 0)
-        throw std::runtime_error("multi-video rendering does not support --window-frames");
-      if (options_.codec_opsd.mode == engine::RefTokensMode::pcrg)
-        throw std::runtime_error("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");
-      if (!options_.codec_opsd.ref_mask.empty())
-        throw std::runtime_error("multi-video rendering does not support --ref-mask");
-      if (s.eff_pack.audio_mode == engine::AudioMode::forced && s.geometry.standalone_audio.reference_t <= 0)
-        throw std::runtime_error("forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)");
-    }
+    const std::size_t eff_budget_bytes = effective_budget_bytes();
+    std::size_t ref_video_tokens = 0;
+    for (const engine::GuideGeometry& gg : s.geometry.guides)
+      ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
+    int ref_img_tokens = 0;
+    for (const engine::SheetGeometry& sh : s.geometry.sheets) ref_img_tokens += (sh.height / 32) * (sh.width / 32);
+    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1), vh = s.geometry.height / 16, vw = s.geometry.width / 16;
+    const int ref_aud_rows = s.geometry.total_ref_audio_t() * model::audio_streams;
+    s.wplan = engine::plan_windows(
+        s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
+        options_.window_frames, options_.window_overlap,
+        [&](int win_t) -> engine::WindowFit {
+          const int audio_t = (s.geometry.video_t > 0 && s.geometry.audio_t > 0)
+                                  ? std::max(1, (s.geometry.audio_t * win_t + s.geometry.video_t - 1) / s.geometry.video_t)
+                                  : s.geometry.audio_t;
+          const int media = win_t * (vh / 2) * (vw / 2) + audio_t * model::audio_streams + ref_img_tokens +
+                            int(ref_video_tokens) + ref_aud_rows;
+          const std::size_t floats = std::size_t(model::latent_channels) * win_t * vh * vw +
+                                     std::size_t(audio_t) * model::audio_in * model::audio_streams;
+          const model::FitEstimate fe = model::estimate_fit(
+              model_, 1024 + media, 1024, int(ref_video_tokens), media, floats, steps,
+              s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
+          return {fe.fits, fe.peak_bytes};
+        });
+    engine::check_render_compat(
+        s.geometry, s.wplan,
+        {.has_dwd_adapter = !options_.dwd_adapter.empty(),
+         .cfg_scale = s.eff.cfg_scale,
+         .keyframe_until = s.eff_pack.keyframe_until,
+         .ref_tokens_mode = options_.codec_opsd.mode,
+         .has_ref_mask = !options_.codec_opsd.ref_mask.empty(),
+         .audio_mode = s.eff_pack.audio_mode,
+         .sampler = s.eff_pack.sampler,
+         .window_blend = options_.window_blend,
+         .steps = std::max(1, int(s.eff_pack.knots.size()) - 1)});
     if (s.relay.fn) {
       s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
       s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16, s.relay.base.video_w = s.geometry.width / 16;
@@ -1225,16 +1345,6 @@ class H3Pipeline final : public engine::Pipeline {
                             (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
                             (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
     codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
-    const std::size_t eff_budget_bytes = effective_budget_bytes();
-    std::size_t ref_video_tokens = 0;
-    for (const engine::GuideGeometry& gg : s.geometry.guides)
-      ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
-    const std::size_t win_budget = s.geometry.guides.size() > 1 ? 0 : eff_budget_bytes;
-    s.wplan = engine::plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
-                                   options_.window_frames, options_.window_overlap, win_budget, s.geometry.height / 16,
-                                   s.geometry.width / 16, ref_video_tokens);
-    if (s.wplan.is_windowed() && !options_.dwd_adapter.empty())
-      throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
     ScopeGuard finish_codecs{[&] {
       active_gazes_ = nullptr;
@@ -1247,6 +1357,7 @@ class H3Pipeline final : public engine::Pipeline {
                             text_encoder::is_nvfp4_precision(options_.text_precision);
     const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
     if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(stream);
+    stop_text_prefault();
     const ConditioningResult cond = encode_conditioning(s, codecs, stream, out);
     encode_canvas_stage(s, codecs, stream, out);
     pack_dit_request(s, codecs, cond, eff_budget_bytes, stream, out);
@@ -1254,7 +1365,6 @@ class H3Pipeline final : public engine::Pipeline {
 
   model::Result run_dit(RenderState& s, const h3_inputs& in, cudaStream_t stream, engine::RenderResult& out) {
     auto mark = Clock::now();
-    if (model_.branch_heap.is_parked()) model_.branch_heap.restore(stream);
     model::Progress dit_progress{};
     auto attach_progress = [&](int packed_rows, int steps) {
       if (!s.relay.fn) return;
@@ -1300,11 +1410,9 @@ class H3Pipeline final : public engine::Pipeline {
     }
     ScopeGuard detach_hessian{[&] { model_.hessian_capture = nullptr; }};
 
-    plan::Settings win_attn = s.eff_attn;
-    if (s.wplan.is_windowed()) {
-      win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
-      if (win_attn.step_cache == plan::StepCache::reuse) win_attn.step_cache = plan::StepCache::off;
-    }
+    const plan::Settings win_attn = s.wplan.is_windowed() ? model::windowed_attention(s.eff_attn) : s.eff_attn;
+    if (s.wplan.is_windowed() && !(win_attn == s.eff_attn))
+      log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
     const std::size_t stage_bytes =
         (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
             ? 0
@@ -1348,8 +1456,22 @@ class H3Pipeline final : public engine::Pipeline {
                                           s.eff_pack.audio_mode)
             : ((s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20)
                                                                                                : 0);
-    if (decode_scratch > model_.arena.capacity())
-      ensure_vram(stream, decode_scratch, std::size_t(256) << 20, "decode_vram");
+    if (decode_scratch > model_.arena.capacity()) {
+      const std::size_t budget = effective_budget_bytes();
+      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
+      const bool needs_evict = mapped + decode_scratch + (std::size_t(256) << 20) > budget;
+      if (options_.is_oneshot && needs_evict) {
+        if (stream) gpu::sync_setup(stream);
+        model_.graph_cache.reset();
+        plan::release_caches(model_.plan);
+        model_.arena.release();
+        model_.branch_heap.release();
+        model_.heap.release();
+        is_ready_ = false;
+      } else {
+        ensure_vram(stream, decode_scratch, std::size_t(256) << 20, "decode_vram");
+      }
+    }
     release_dit_host_pins(stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
@@ -1394,19 +1516,27 @@ class H3Pipeline final : public engine::Pipeline {
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   engine::Cache cache_;
+  std::optional<Safetensors> prefault_text_;
+  os::AsyncPrefaulter text_prefaulter_;
   const engine::GazeSet* active_gazes_ = nullptr;
   const engine::KeyframeInputs* active_keyframes_ = nullptr;
   int active_prompt_frames_ = 0;
   cudaStream_t active_stream_ = nullptr;
   std::string gpu_name_;
-  fs::path prev_checkpoint_;
-  std::vector<float> prev_raw_knots_;
   bool configured_ = false;
   bool is_ready_ = false;
 };
 
 void h3_validate(const engine::Options& common) {
-  check_h3_files(resolve_h3_options(model::parse(common)), true);
+  const model::Options opts = resolve_h3_options(model::parse(common));
+  check_h3_files(opts, true);
+  std::error_code ec;
+  if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
+    const bool dwd_has_dit = model::has_dit_adapter_tensors(opts.dwd_adapter);
+    const fs::path overlay = model::resolve_adapter_overlay(opts);
+    const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+    model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
+  }
 }
 
 void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaStream_t stream,
@@ -1419,6 +1549,7 @@ void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaSt
   const bool dwd_has_dit = model::has_dit_adapter_tensors(opts.dwd_adapter);
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+  model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras) {
     if (lf.apply == lora::Apply::branch) {
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop ':branch' from --lora " +

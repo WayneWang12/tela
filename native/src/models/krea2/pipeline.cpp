@@ -341,8 +341,12 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
             {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
 
-    h3::model::steps::advance(state, velocity, image_floats,
-                              sigmas[std::size_t(step) + 1] - sigmas[std::size_t(step)], stream);
+    // The flow-matching Euler step for a model that predicts the velocity: `x += dt * velocity`.
+    // At the last step `dt == -sigma`, which lands exactly on the clean sample, so the schedule
+    // needs no special case for it.
+    const float dt = sigmas[std::size_t(step) + 1] - sigmas[std::size_t(step)];
+    h3::model::steps::linear(state, velocity, nullptr, nullptr, nullptr, image_floats,
+                             {.c_x = 1.f, .w0 = dt}, stream);
     step_end.record(stream);
     step_end.sync();
     float step_ms = 0.f;

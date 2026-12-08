@@ -50,7 +50,7 @@ ScratchView carve_scratch(Bump& b, std::size_t slot_stride_bytes, int max_rank, 
   return {
       .ring = b.alloc<std::byte>(2 * slot_stride_bytes, align_bytes),
       .act = b.alloc<__nv_bfloat16>(std::size_t(strip_max) * ffn, align_bytes),
-      .mid = b.alloc<__nv_bfloat16>(std::size_t(strip_max) * std::max(1, max_rank), align_bytes),
+      .mid = b.alloc<__nv_bfloat16>(std::size_t(strip_max) * std::max(1, 3 * max_rank), align_bytes),
       .blas_ws = b.alloc<std::byte>(detail::kBlasWsBytes, align_bytes),
   };
 }
@@ -59,6 +59,22 @@ void run_out(const RefPair& out, const RefDims& dims, const __nv_bfloat16* attn,
              __nv_bfloat16* y, const linear::Gate* gate, const ScratchView& sv, cudaStream_t stream) {
   if (!out || ref_end <= ref_begin) return;
   const int inner = dims.inner_dim();
+  const Factors f{out.a, out.b, out.rank, out.rows, out.scale, 0};
+  const std::span<const Factors> fs(&f, 1);
+  if (out.rank % 8 == 0 && inner % 8 == 0) {
+    for (int r0 = ref_begin; r0 < ref_end; r0 += strip_max) {
+      const int m = std::min(strip_max, ref_end - r0);
+      const __nv_bfloat16* in = attn + std::size_t(r0) * inner;
+      if (gate) {
+        linear::Gate g = *gate;
+        g.begin = gate->begin + r0;
+        branch_gate(fs, linear::Input::plain, in, m, inner, g, sv.mid, stream, dims.hidden);
+      } else {
+        branch(fs, linear::Input::plain, in, m, inner, y + std::size_t(r0) * dims.hidden, sv.mid, stream, dims.hidden);
+      }
+    }
+    return;
+  }
   for (int r0 = ref_begin; r0 < ref_end; r0 += strip_max) {
     const int m = std::min(strip_max, ref_end - r0);
     const __nv_bfloat16* in = attn + std::size_t(r0) * inner;
@@ -77,6 +93,24 @@ void run_fc2(const RefPair& fc2, const RefDims& dims, const __nv_bfloat16* fc1_c
   const int r_lo = std::max(chunk_begin, ref_begin), r_hi = std::min(chunk_begin + chunk_rows, ref_end);
   if (!fc2 || r_hi <= r_lo) return;
   const bool is_swiglu = (input == linear::Input::swiglu);
+  const Factors f{fc2.a, fc2.b, fc2.rank, fc2.rows, fc2.scale, 0};
+  const std::span<const Factors> fs(&f, 1);
+  if (fc2.rank % 8 == 0 && dims.ffn % 8 == 0) {
+    for (int r0 = r_lo; r0 < r_hi; r0 += strip_max) {
+      const int m = std::min(strip_max, r_hi - r0);
+      const __nv_bfloat16* in =
+          fc1_chunk + std::size_t(r0 - chunk_begin) * (is_swiglu ? (2 * std::size_t(dims.ffn)) : std::size_t(dims.ffn));
+      if (gate) {
+        linear::Gate g = *gate;
+        g.begin = gate->begin + (r0 - chunk_begin);
+        branch_gate(fs, input, in, m, dims.ffn, g, sv.mid, stream, dims.hidden);
+      } else {
+        branch(fs, input, in, m, dims.ffn, y_chunk + std::size_t(r0 - chunk_begin) * dims.hidden, sv.mid, stream,
+               dims.hidden);
+      }
+    }
+    return;
+  }
   const int step_rows = (gate && is_swiglu) ? (strip_max / 2) : strip_max;
   for (int r0 = r_lo; r0 < r_hi; r0 += step_rows) {
     const int m = std::min(step_rows, r_hi - r0);
@@ -100,13 +134,17 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
   if (dims.ref_block_prefix.empty())
     throw std::invalid_argument("RefBranch::open: ref_block_prefix must not be empty");
+  const Safetensors st(file);
+  const auto& names = st.names();
+  if (std::any_of(names.begin(), names.end(), is_kron_tensor))
+    throw std::runtime_error(file.string() + ": LoKr supports :fold and :branch only.");
+
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
   rb->dims_ = dims;
   rb->blocks_.resize(std::size_t(dims.blocks));
   rb->piece_index_.assign(std::size_t(dims.blocks), -1);
   const auto targets = target_specs(dims);
 
-  const Safetensors st(file);
   std::optional<float> meta_alpha;
   if (const auto it = st.metadata().find("lora_alpha"); it != st.metadata().end() && !it->second.empty())
     meta_alpha = std::stof(it->second);
@@ -151,7 +189,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     total_host += off;
   }
 
-  for (const std::string& name : st.names())
+  for (const std::string& name : names)
     if (!consumed.contains(name))
       throw std::runtime_error(file.string() + ": unexpected tensor '" + name + "' in ref-row LoRA");
   if (total_host == 0)

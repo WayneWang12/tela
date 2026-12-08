@@ -15,8 +15,9 @@
 #include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -32,6 +33,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -46,12 +49,16 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t k_max_headers = 64u << 10, k_max_body = 64u << 20, k_stream_chunk = 64u << 10;
-constexpr int k_max_workers = 64, k_io_deadline_s = 30, k_recv_poll_s = 2;
+constexpr int k_io_deadline_s = 30, k_poll_ms = 25;
+
+std::atomic<bool> g_stop{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 #ifdef _WIN32
 using Socket = SOCKET;
 constexpr Socket k_invalid_sock = INVALID_SOCKET;
 void close_sock(Socket s) { if (s != k_invalid_sock) ::closesocket(s); }
+void disable_sock_inherit(Socket s) { ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0); }
 void set_sock_timeout(Socket s, int opt, int sec) {
   const DWORD ms = static_cast<DWORD>(sec) * 1000u;
   ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&ms), sizeof(ms));
@@ -61,17 +68,23 @@ bool sock_eintr() { return ::WSAGetLastError() == WSAEINTR; }
 std::string sock_err() { return "WSA error " + std::to_string(::WSAGetLastError()); }
 std::ptrdiff_t sock_send(Socket s, const char* p, std::size_t n) { return ::send(s, p, int(std::min<std::size_t>(n, 1u << 20)), 0); }
 std::ptrdiff_t sock_recv(Socket s, char* p, std::size_t n) { return ::recv(s, p, int(n), 0); }
-std::atomic<bool> g_stop{false};
+int wait_sock_readable(Socket s, int timeout_ms) {
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(s, &rfds);
+  timeval tv{.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
+  return ::select(0, &rfds, nullptr, nullptr, &tv);
+}
 BOOL WINAPI win_ctrl(DWORD c) { if (c <= CTRL_CLOSE_EVENT) { g_stop.store(true, std::memory_order_release); return TRUE; } return FALSE; }
 struct WsaGuard {
   WsaGuard() { WSADATA w{}; if (::WSAStartup(MAKEWORD(2, 2), &w) != 0) throw std::runtime_error("serve: WSAStartup failed"); }
   ~WsaGuard() { ::WSACleanup(); }
 };
-bool stop_requested() { return g_stop.load(std::memory_order_acquire); }
 #else
 using Socket = int;
 constexpr Socket k_invalid_sock = -1;
 void close_sock(Socket s) { if (s >= 0) ::close(s); }
+void disable_sock_inherit(Socket s) { (void)::fcntl(s, F_SETFD, FD_CLOEXEC); }
 void set_sock_timeout(Socket s, int opt, int sec) {
   timeval tv{.tv_sec = sec, .tv_usec = 0};
   ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
@@ -81,9 +94,11 @@ bool sock_eintr() { return errno == EINTR; }
 std::string sock_err() { return std::strerror(errno); }
 std::ptrdiff_t sock_send(Socket s, const char* p, std::size_t n) { return ::send(s, p, n, MSG_NOSIGNAL); }
 std::ptrdiff_t sock_recv(Socket s, char* p, std::size_t n) { return ::recv(s, p, n, 0); }
-volatile std::sig_atomic_t g_stop = 0;
-void handle_signal(int) { g_stop = 1; }
-bool stop_requested() { return g_stop != 0; }
+int wait_sock_readable(Socket s, int timeout_ms) {
+  pollfd pfd{.fd = s, .events = POLLIN, .revents = 0};
+  return ::poll(&pfd, 1, timeout_ms);
+}
+void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 #endif
 
 struct SocketGuard {
@@ -132,24 +147,38 @@ void send_response(Socket fd, const HttpResponse& res) {
   }
 }
 
-std::ptrdiff_t recv_bounded(Socket fd, char* chunk, std::size_t want, Clock::time_point deadline) {
+bool is_stopped(const std::atomic<bool>& local_stop, const std::atomic<bool>* ext_stop) noexcept {
+  return local_stop.load(std::memory_order_acquire) || (ext_stop && ext_stop->load(std::memory_order_acquire));
+}
+
+std::ptrdiff_t recv_bounded(Socket fd, char* chunk, std::size_t want, Clock::time_point deadline,
+                            const std::atomic<bool>& local_stop, const std::atomic<bool>* ext_stop) {
   while (true) {
-    if (stop_requested()) throw std::runtime_error("server shutting down");
-    if (Clock::now() >= deadline) throw std::runtime_error("HTTP request timed out");
+    if (is_stopped(local_stop, ext_stop)) throw std::runtime_error("server shutting down");
+    const auto now = Clock::now();
+    if (now >= deadline) throw std::runtime_error("HTTP request timed out");
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int wait_ms = static_cast<int>(std::clamp<long long>(rem_ms, 1, k_poll_ms));
+    const int ready = wait_sock_readable(fd, wait_ms);
+    if (ready == 0) continue;
+    if (ready < 0) {
+      if (sock_eintr()) continue;
+      return -1;
+    }
     const std::ptrdiff_t n = sock_recv(fd, chunk, want);
     if (n < 0 && sock_retryable()) continue;
     return n;
   }
 }
 
-HttpRequest read_http(Socket fd) {
+HttpRequest read_http(Socket fd, const std::atomic<bool>& local_stop, const std::atomic<bool>* ext_stop) {
   const auto deadline = Clock::now() + std::chrono::seconds(k_io_deadline_s);
   std::string buf;
   buf.reserve(4096);
   char chunk[4096];
   std::size_t hdr_end = std::string::npos;
   while (hdr_end == std::string::npos) {
-    const std::ptrdiff_t n = recv_bounded(fd, chunk, sizeof chunk, deadline);
+    const std::ptrdiff_t n = recv_bounded(fd, chunk, sizeof chunk, deadline, local_stop, ext_stop);
     if (n <= 0) throw std::runtime_error("client closed connection before headers completed");
     buf.append(chunk, std::size_t(n));
     hdr_end = buf.find("\r\n\r\n");
@@ -160,7 +189,8 @@ HttpRequest read_http(Socket fd) {
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw BadRequest("HTTP body exceeds 64 MiB limit", std::nullopt, 413);
   while (req.body.size() < req.content_length) {
-    const std::ptrdiff_t n = recv_bounded(fd, chunk, std::min(sizeof chunk, req.content_length - req.body.size()), deadline);
+    const std::ptrdiff_t n =
+        recv_bounded(fd, chunk, std::min(sizeof chunk, req.content_length - req.body.size()), deadline, local_stop, ext_stop);
     if (n <= 0) throw std::runtime_error("client closed connection before body completed");
     req.body.append(chunk, std::size_t(n));
   }
@@ -183,23 +213,6 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
   (void)cudaSetDevice(device);
   (void)cudaMemGetInfo(&free_b, &total_b);
   return {std::uint64_t(free_b >> 20), std::uint64_t(total_b >> 20)};
-}
-
-struct ParsedRefs {
-  std::vector<SheetRef> sheets;
-  std::vector<GuideRef> guides;
-  fs::path audio;
-};
-
-ParsedRefs parse_refs(const std::vector<std::string>& refs) {
-  ParsedRefs out;
-  for (const std::string& spec : refs) {
-    const ParsedRef ref = parse_ref_spec(spec);
-    if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp});
-    else if (ref.kind == RefKind::video) out.guides.push_back({ref.path, ref.mp});
-    else out.audio = ref.path;
-  }
-  return out;
 }
 
 void relay_progress(void* ctx, const h3_progress_event* ev) {
@@ -244,7 +257,7 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
 
 RenderResult execute_render(ServerState& st, const RenderJob& job, const ProgressFn& on_progress) {
   const auto wall_t0 = Clock::now();
-  ParsedRefs refs;
+  RefBundle refs;
   std::vector<std::string> job_opts;
   std::vector<std::string> eff_options;
   int width = job.width, height = job.height;
@@ -255,7 +268,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   if (job.pix_fmt) encode.pix_fmt = *job.pix_fmt;
   try {
     engine::validate_video_encode(encode);
-    refs = parse_refs(job.refs);
+    for (const std::string& spec : job.refs) refs.add(spec);
     if (!job.size.empty()) apply_size_spec(job.size, width, height, job_opts, "size");
     if ((width != 0 || height != 0) && (width <= 0 || height <= 0))
       throw std::runtime_error("width and height must both be positive");
@@ -275,24 +288,16 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
       }
     }
     eff_options = build_effective_options(st.policy, resolved_ckpt, target_family, job_opts);
+    check_audio_ref_mode(refs.audios.size(), eff_options);
   } catch (const std::exception& e) {
     throw BadRequest(e.what());
   }
 
   const auto io_in_t0 = Clock::now();
-  std::vector<engine::Picture> sheet_imgs;
-  std::vector<h3_picture> sheet_views;
-  sheet_imgs.reserve(refs.sheets.size()), sheet_views.reserve(refs.sheets.size());
-  for (const SheetRef& s : refs.sheets) sheet_imgs.push_back(engine::read_picture(s.path));
-  for (std::size_t i = 0; i < refs.sheets.size(); ++i)
-    sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
-  const int max_clip_frames = frames > 0 ? frames + 32 : 0;
-  const std::vector<engine::Clip> clips = read_clips_parallel(refs.guides, max_clip_frames);
-  const std::vector<h3_video> guide_views = make_guide_views(clips, refs.guides);
-  const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
+  const LoadedRefs media = load_render_refs(refs, frames);
   const double io_in_ms = since_ms(io_in_t0);
 
-  const h3_inputs inputs = build_inputs(guide_views, sheet_views, job.prompt, !refs.audio.empty(), sound,
+  const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                         width, height, frames, job.seed, job.prompt_neg, job.cfg);
 
   OwnedOutput owned;
@@ -332,12 +337,12 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   };
 }
 
-void handle_client(Socket client_fd, ApiRouter& router) {
+void handle_client(Socket client_fd, ApiRouter& router, const std::atomic<bool>& local_stop,
+                   const std::atomic<bool>* ext_stop) {
   SocketGuard fd_guard{client_fd};
-  set_sock_timeout(client_fd, SO_RCVTIMEO, k_recv_poll_s);
   set_sock_timeout(client_fd, SO_SNDTIMEO, k_io_deadline_s);
   try {
-    const HttpRequest req = read_http(client_fd);
+    const HttpRequest req = read_http(client_fd, local_stop, ext_stop);
     send_response(client_fd, router.dispatch(req));
   } catch (const BadRequest& e) {
     send_response(client_fd, json_response(e.status, openai_error(e.status, e.what(), e.param)));
@@ -346,20 +351,55 @@ void handle_client(Socket client_fd, ApiRouter& router) {
   }
 }
 
+struct WorkerSlot {
+  std::thread thread;
+  bool done = false;
+};
+
 struct WorkerPool {
   std::mutex mu;
   std::condition_variable cv;
   int active = 0;
+  int max_workers = 64;
+  std::list<WorkerSlot> slots;
+
+  explicit WorkerPool(int limit) : max_workers(std::max(1, limit)) {}
+
+  void collect_finished(std::vector<std::thread>& out) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto it = slots.begin(); it != slots.end();) {
+      if (it->done) {
+        if (it->thread.joinable()) out.push_back(std::move(it->thread));
+        it = slots.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void reap_finished() {
+    std::vector<std::thread> to_join;
+    collect_finished(to_join);
+    for (std::thread& t : to_join) t.join();
+  }
 
   void wait_idle() {
-    std::unique_lock<std::mutex> lk(mu);
-    cv.wait(lk, [&] { return active == 0; });
+    std::vector<std::thread> to_join;
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return active == 0; });
+      for (WorkerSlot& s : slots) {
+        if (s.thread.joinable()) to_join.push_back(std::move(s.thread));
+      }
+      slots.clear();
+    }
+    for (std::thread& t : to_join) t.join();
   }
 };
 
 void install_signals() {
-#ifdef _WIN32
   g_stop.store(false, std::memory_order_release);
+#ifdef _WIN32
   ::SetConsoleCtrlHandler(win_ctrl, TRUE);
 #else
   std::signal(SIGPIPE, SIG_IGN);
@@ -368,14 +408,14 @@ void install_signals() {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGINT, &sa, nullptr);
   sigaction(SIGTERM, &sa, nullptr);
-  g_stop = 0;
 #endif
 }
 
-Socket open_listener(const std::string& host, int port, std::string& bind_host) {
+Socket open_listener(const std::string& host, int port, std::string& bind_host, int& bound_port) {
   const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
   SocketGuard fd_guard{listen_fd};
+  disable_sock_inherit(listen_fd);
   int reuse = 1;
   ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
@@ -386,17 +426,31 @@ Socket open_listener(const std::string& host, int port, std::string& bind_host) 
     throw std::runtime_error("serve: invalid IPv4 listen address '" + host + "'");
   if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
     throw std::runtime_error("serve: bind(" + bind_host + ":" + std::to_string(port) + ") failed: " + sock_err());
-  if (::listen(listen_fd, 64) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
+  if (::listen(listen_fd, SOMAXCONN) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
+
+  sockaddr_in actual{};
+  socklen_t actual_len = sizeof(actual);
+  if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&actual), &actual_len) != 0)
+    throw std::runtime_error("serve: getsockname() failed: " + sock_err());
+  bound_port = static_cast<int>(ntohs(actual.sin_port));
+
   fd_guard.fd = k_invalid_sock;
   return listen_fd;
 }
 
-void accept_client(Socket client_fd, ApiRouter& router, WorkerPool& pool) {
+void accept_client(Socket client_fd, ApiRouter& router, WorkerPool& pool, const std::atomic<bool>& local_stop,
+                   const std::atomic<bool>* ext_stop) {
+  pool.reap_finished();
+  std::list<WorkerSlot>::iterator slot_it;
   bool busy = false;
   {
     std::lock_guard<std::mutex> lk(pool.mu);
-    if (pool.active >= k_max_workers) busy = true;
-    else ++pool.active;
+    if (pool.active >= pool.max_workers) {
+      busy = true;
+    } else {
+      ++pool.active;
+      slot_it = pool.slots.emplace(pool.slots.end());
+    }
   }
   if (busy) {
     set_sock_timeout(client_fd, SO_SNDTIMEO, 2);
@@ -404,16 +458,21 @@ void accept_client(Socket client_fd, ApiRouter& router, WorkerPool& pool) {
     close_sock(client_fd);
     return;
   }
+  WorkerSlot* slot = &*slot_it;
   try {
-    std::thread([client_fd, &router, &pool] {
-      try { handle_client(client_fd, router); } catch (...) {}
+    std::thread worker([client_fd, &router, &pool, slot, &local_stop, ext_stop] {
+      try { handle_client(client_fd, router, local_stop, ext_stop); } catch (...) {}
       std::lock_guard<std::mutex> lk(pool.mu);
+      slot->done = true;
       --pool.active;
       pool.cv.notify_all();
-    }).detach();
+    });
+    std::lock_guard<std::mutex> lk(pool.mu);
+    slot->thread = std::move(worker);
   } catch (...) {
     close_sock(client_fd);
     std::lock_guard<std::mutex> lk(pool.mu);
+    pool.slots.erase(slot_it);
     --pool.active;
     pool.cv.notify_all();
   }
@@ -421,10 +480,53 @@ void accept_client(Socket client_fd, ApiRouter& router, WorkerPool& pool) {
 
 }
 
-int serve(const ServeConfig& cfg) {
+struct HttpServer::Impl {
 #ifdef _WIN32
-  WsaGuard wsa_guard;
+  WsaGuard wsa;
 #endif
+  ApiRouter& router;
+  std::string bind_host;
+  int bound_port = 0;
+  int max_workers = 64;
+  Socket listen_fd = k_invalid_sock;
+  std::atomic<bool> stop_flag{false};
+
+  Impl(ApiRouter& r, const std::string& host, int port, int workers)
+      : router(r), max_workers(std::max(1, workers)) {
+    listen_fd = open_listener(host, port, bind_host, bound_port);
+  }
+
+  ~Impl() noexcept { close_sock(listen_fd); }
+};
+
+HttpServer::HttpServer(ApiRouter& router, std::string host, int port, int max_workers)
+    : impl_(std::make_unique<Impl>(router, host, port, max_workers)) {}
+
+HttpServer::~HttpServer() noexcept = default;
+
+int HttpServer::port() const noexcept { return impl_->bound_port; }
+const std::string& HttpServer::host() const noexcept { return impl_->bind_host; }
+void HttpServer::stop() noexcept { impl_->stop_flag.store(true, std::memory_order_release); }
+
+void HttpServer::run(const std::atomic<bool>* external_stop) {
+  WorkerPool pool(impl_->max_workers);
+  while (!is_stopped(impl_->stop_flag, external_stop)) {
+    if (wait_sock_readable(impl_->listen_fd, k_poll_ms) <= 0) continue;
+    sockaddr_in peer{};
+    socklen_t peer_len = sizeof(peer);
+    const Socket client_fd = ::accept(impl_->listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+    if (client_fd == k_invalid_sock) {
+      if (!sock_eintr() && !is_stopped(impl_->stop_flag, external_stop))
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+    disable_sock_inherit(client_fd);
+    accept_client(client_fd, impl_->router, pool, impl_->stop_flag, external_stop);
+  }
+  pool.wait_idle();
+}
+
+int serve(const ServeConfig& cfg) {
   install_signals();
 
   const auto start = Clock::now();
@@ -455,7 +557,7 @@ int serve(const ServeConfig& cfg) {
                                    ? parse::clean_gpu_name(props.name)
                                    : "CUDA GPU";
 
-  const std::string explicit_models = find_option_value(open_options, "models");
+  const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   const fs::path models_dir = parse::resolve_models_dir(explicit_models);
   st.model_roots = parse::model_search_roots(explicit_models);
   const std::string active_model = !st.policy.startup_checkpoint.empty()
@@ -479,7 +581,7 @@ int serve(const ServeConfig& cfg) {
   backend.default_model = active_model;
   backend.models_dir = models_dir;
   backend.model_roots = st.model_roots;
-  backend.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
+  backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
   backend.resolve_spec = [startup_spec, default_model = active_model,
                           roots = st.model_roots](std::string_view model) -> std::optional<engine::ModelSpec> {
     const std::string low = ascii_lower(model);
@@ -497,34 +599,13 @@ int serve(const ServeConfig& cfg) {
   };
 
   ApiRouter router(std::move(backend));
-
-  std::string bind_host;
-  const Socket listen_fd = open_listener(cfg.host, cfg.port, bind_host);
-  SocketGuard fd_guard{listen_fd};
+  HttpServer server(router, cfg.host, cfg.port);
 
   std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s model=%s ready_s=%.2f\n",
-               bind_host.c_str(), cfg.port, gpu_name.c_str(), active_model.c_str(), since_ms(start) / 1000.0);
+               server.host().c_str(), server.port(), gpu_name.c_str(), active_model.c_str(), since_ms(start) / 1000.0);
   std::fflush(stderr);
 
-  WorkerPool pool;
-  while (!stop_requested()) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(listen_fd, &rfds);
-    timeval tv{.tv_sec = 0, .tv_usec = 500000};
-    if (::select(static_cast<int>(listen_fd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-
-    sockaddr_in peer{};
-    socklen_t peer_len = sizeof(peer);
-    const Socket client_fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-    if (client_fd == k_invalid_sock) {
-      if (!sock_eintr() && !stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      continue;
-    }
-    accept_client(client_fd, router, pool);
-  }
-
-  pool.wait_idle();
+  server.run(&g_stop);
   router.shutdown();
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n",
                static_cast<unsigned long long>(router.renders()));

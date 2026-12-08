@@ -315,14 +315,29 @@ void test_reserved_host_va() {
   require(base != nullptr, "reserve_host non-null");
   require(reinterpret_cast<std::uintptr_t>(base) % pg == 0, "reserve_host page aligned");
 
+  auto check_res = [](const void* addr, std::size_t len, std::size_t res, std::size_t com, const char* msg) {
+    const auto r = os::host_range_residency(addr, len);
+    require(r.resident_bytes == res && r.committed_bytes == com, msg);
+  };
+  check_res(nullptr, 0, 0, 0, "null residency is zero");
+  check_res(base, k_bytes, 0, 0, "fresh reserve_host has zero residency");
+
   os::commit_host(base, std::size_t(1) << 20, std::size_t(2) << 20);
   auto* p = static_cast<std::uint8_t*>(base);
   std::memset(p + (std::size_t(1) << 20), 0x3c, std::size_t(2) << 20);
   require(p[std::size_t(1) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c, "committed range writable");
+#if defined(__linux__) || defined(_WIN32)
+  check_res(p + (std::size_t(1) << 20), std::size_t(2) << 20, std::size_t(2) << 20, std::size_t(2) << 20, "touched range resident");
+  check_res(base, std::size_t(1) << 20, 0, 0, "untouched prefix stays non-resident");
+#endif
 
   os::decommit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   require(p[std::size_t(2) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c,
           "decommit preserves untouched neighbor range");
+#if defined(__linux__) || defined(_WIN32)
+  check_res(p + (std::size_t(1) << 20), std::size_t(1) << 20, 0, 0, "decommit clears residency");
+  check_res(p + (std::size_t(2) << 20), std::size_t(1) << 20, std::size_t(1) << 20, std::size_t(1) << 20, "neighbor remains resident");
+#endif
   os::commit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   p[std::size_t(1) << 20] = 0x7e;
   require(p[std::size_t(1) << 20] == 0x7e, "recommitted range writable");
@@ -444,6 +459,41 @@ void test_subprocess() {
           "os::Process captured stdout+stderr: " + text);
 }
 
+void test_async_prefaulter() {
+  const fs::path file = check::scratch("core_os_prefault.bin");
+  constexpr std::size_t k_bytes = std::size_t(3) << 20;
+  std::vector<std::uint8_t> payload(k_bytes);
+  for (std::size_t i = 0; i < k_bytes; ++i) payload[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xff);
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    require(static_cast<bool>(out), "write prefault test file");
+  }
+  evict_file_cache(file);
+  os::MappedFile mf(file);
+
+  os::AsyncPrefaulter empty_pf;
+  empty_pf.start({});
+  require(!empty_pf.active() && !empty_pf.finished() && empty_pf.prefaulted_bytes() == 0,
+          "empty AsyncPrefaulter stays idle");
+
+  os::AsyncPrefaulter pf;
+  pf.start({{mf.data(), mf.size()}});
+  os::AsyncPrefaulter moved(std::move(pf));
+  moved.stop();
+  require(!moved.active() && !moved.finished(), "AsyncPrefaulter stopped cleanly");
+  require(moved.prefaulted_bytes() == 0, "stopped AsyncPrefaulter resets state");
+
+  os::AsyncPrefaulter pf2;
+  pf2.start({{mf.data(), std::size_t(1) << 20}, {mf.data() + (std::size_t(1) << 20), mf.size() - (std::size_t(1) << 20)}});
+  while (!pf2.finished()) {}
+  require(pf2.prefaulted_bytes() == mf.size(), "AsyncPrefaulter completed full prefault");
+  pf2.stop();
+
+  std::error_code ec;
+  fs::remove(file, ec);
+}
+
 }
 
 int main() {
@@ -459,5 +509,6 @@ int main() {
     test_read_cached_and_atomic_replace();
     test_paths_env_tty();
     test_subprocess();
+    test_async_prefaulter();
   });
 }

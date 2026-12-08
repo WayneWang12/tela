@@ -26,11 +26,11 @@
 namespace h3::engine {
 
 inline constexpr int k_max_guides = 16;
+inline constexpr int k_max_audio_refs = 16;
 
-struct AudioRef {
-  const float* pcm = nullptr;
-  int samples = 0, rate = 0, channels = 0;
-};
+inline constexpr bool window_scope_includes(std::uint64_t mask, int wi) noexcept {
+  return mask == 0 || wi < 0 || (wi < 64 && ((mask >> wi) & std::uint64_t(1)) != 0);
+}
 
 struct Prompt {
   std::vector<__nv_bfloat16> states;
@@ -65,7 +65,7 @@ struct AudioTrack {
 };
 struct Sound {
   std::vector<AudioTrack> guide_refs;
-  AudioTrack standalone_ref;
+  std::vector<AudioTrack> standalone_refs;
   AudioTrack target;
 };
 struct Keyframe {
@@ -147,11 +147,13 @@ struct GuideGeometry {
   int width = 0, height = 0;
   int feed_width = 0, feed_height = 0;
   AudioGeometry audio;
+  std::uint64_t window_mask = 0;
 };
 
 struct SheetGeometry {
   int width = 0, height = 0;
   int vision_width = 0, vision_height = 0;
+  std::uint64_t window_mask = 0;
 };
 
 struct Geometry {
@@ -165,28 +167,40 @@ struct Geometry {
   bool is_remake = false;
   int visual_refmod_count = 0;
   std::vector<int> pins;
-  AudioGeometry standalone_audio;
+  std::vector<int> pinned_sheets;
+  std::vector<AudioGeometry> standalone_audios;
   int target_audio_samples = 0;
 
   bool has_guides() const noexcept { return !guides.empty(); }
   bool has_keyframes() const noexcept { return has_first_frame || has_last_frame || !pins.empty(); }
-  const AudioGeometry& forced_audio() const noexcept { return guides.size() == 1 ? guides[0].audio : standalone_audio; }
+  const AudioGeometry& forced_audio() const noexcept {
+    static constexpr AudioGeometry k_empty{};
+    if (guides.size() == 1 && standalone_audios.empty()) return guides[0].audio;
+    if (standalone_audios.size() == 1) return standalone_audios[0];
+    return k_empty;
+  }
   int total_ref_audio_t() const noexcept {
-    int total = standalone_audio.reference_t;
+    int total = 0;
     for (const GuideGeometry& gg : guides) total += gg.audio.reference_t;
+    for (const AudioGeometry& sa : standalone_audios) total += sa.reference_t;
     return total;
   }
   bool has_any_audio() const noexcept {
-    if (standalone_audio.cut > 0) return true;
     for (const GuideGeometry& gg : guides)
       if (gg.audio.cut > 0) return true;
+    for (const AudioGeometry& sa : standalone_audios)
+      if (sa.cut > 0) return true;
     return false;
   }
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 std::vector<h3_video> input_guides(const h3_inputs& inputs);
-AudioRef forced_audio_source(const h3_inputs& inputs);
+std::vector<h3_audio_ref> input_audios(const h3_inputs& inputs);
+std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs);
+h3_audio_ref forced_audio_source(const h3_inputs& inputs);
+void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 
@@ -269,7 +283,7 @@ class Codecs {
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
-                       const KeyframeInputs* keyframes = nullptr);
+                       const KeyframeInputs* keyframes = nullptr, int window_index = -1);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
@@ -296,8 +310,5 @@ class Codecs {
 };
 
 model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
-
-std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t = 1.f,
-                                 float final_step_size_scale = 0.5f, float min_raw_t = 0.f);
 
 }

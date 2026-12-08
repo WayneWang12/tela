@@ -30,7 +30,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 - **Single source of truth for model definitions — zero hardcoded dimensions:**
   - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe (like `qwen3vl::Config::load`) as its single source of truth for layer counts, dims, heads, channels, and defaults.
   - Family-specific options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in per-family `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.
-  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), query `ModelSpec`, and derive byte budgets from `Placer` / `nn::Ctx::measure()` instead of magic byte literals.
+  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), query `ModelSpec`, and derive byte budgets from `Placer` / `nn::Ctx::measure()` / `Slots` instead of magic byte literals.
   ```cpp
   // BAD (real violations: model dimensions leaked into shared layers & magic byte literals)
   // core/config.h:          constexpr int block_count = 50, hidden = 5376;
@@ -40,28 +40,54 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
   // apps/tela/doctor.h:     constexpr int64_t block_bytes = 212ll * mib; // 50 blocks hardcoded
   // models/qwen3vl/qwen3vl.cpp: constexpr size_t k_w4_layer_slot_bytes = 274600000ULL;
 
-  // GOOD (single source of truth via Config::load / config.h, ModelSpec, explicit dims, Placer bytes)
-  // models/h3/config.h:     constexpr int k_block_count = 50, k_hidden = 5376;
+  // GOOD (single source of truth via Config::load / dit.h, ModelSpec, explicit dims, dry-run bytes)
+  // models/h3/dit.h:        inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
   // models/qwen3vl/:        Config cfg = Config::load(st); // shapes probed from safetensors
   // plan/make.cpp:          begin_block(int heads, ...) { ... heads ... }
   // lora/ref_branch.h:      struct Dims { int hidden, ffn; }; // passed by caller
   // models/common/hessian.h: size buffers from layer.cols at init (no hardcoded k_max_dim)
-  // models/qwen3vl/qwen3vl.cpp: const size_t slot_bytes = measure_layer_slot_bytes(cfg); // dry Placer walk
+  // models/qwen3vl/:        const std::size_t slot_bytes = layer_slot_bytes(precision, cfg); // dry Placer walk
   ```
 - **Explicit per-model CMake targets:** List sources explicitly for `h3_nn`, `h3_common`, and each model target (`h3_dit`, `h3_video_vae`, `h3_audio_vae`, `h3_qwen3vl`) — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
 - **Move-only RAII, `nn::Ctx`, and convergent state mutators:**
-  - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `Ring::Guard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown.
+  - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `gpu::DeviceGuard`, `Ring::Guard`, `Ring::DualGuard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown. Use `Ring::lease_pair(p0, p1)` (`DualGuard`) whenever two ring pieces are live simultaneously so destruction and partial-failure rollback stay strictly FIFO.
   - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or leave legacy raw scratch structs behind.
   - Memory and residency mutators must be **bidirectional and convergent** (`Heap::pin_host_tail(from_bytes)`, `set_vram_budget(bytes)`), handling grow, shrink, and reset cleanly — never one-way `shrink_X()` hacks.
+  - **Single-source VRAM planning (`models/common/vram.{h,cpp}`):** Route every stage's VRAM budget and residency selection through `vram::usable_bytes()`, `vram::fit_resident()`, and `vram::pick()`. Keep `vram::` 100% model-agnostic (zero H3/Qwen/VAE fields or callbacks); models supply candidate `vram::Option` structs and stay responsible for applying the picked mode.
+  - **Complete CUDA Graph keys (`GraphKey` / `WarmShapeKey`):** Every execution-mode knob that changes kernel launch topology or tensor shapes (`device`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `GraphKey` and `WarmShapeKey`, and any residency/shape transition must clear `graph_cache`.
 
 ## 2. Structs, Headers & Control Flow
 
 - **Flat, data-oriented structs.** Prefer plain value structs (`gpu::Facts`, `Slot`, `DenseGemm`, `Bump`) over class hierarchies. Zero virtual dispatch or RTTI on inference paths.
-- **No wrapper classes, no `utils/` dumps.** Put shared helpers in the owning module (`core/`, `kernels/attn/common/ptx.cuh`, `kernels/linear/int4_common.cuh`, `kernels/linear/blas.h`). Deduplicate before adding a second copy.
+- **The 3-Question Wrapper Bar (no `utils/` dumps).** A wrapper earns its existence **only** if it does at least one of:
+  1. **Enforces a resource lifetime or invariant (RAII):** `DeviceBuf`, `PinnedUploader`, `Bump` — move/destructor semantics make leaks, dangling host buffers, or out-of-bounds writes impossible.
+  2. **Isolates a hard OS / ABI / compiler boundary:** `os::Process` (Win32 vs POSIX), `extern "C"` C ABI, or an NVCC-free `.h` bridging an NVCC-only `.cu` (`l2.{h,cu}`).
+  3. **Consolidates duplicated invariants into a narrower, safer contract:** e.g. `ptx::rescale_o16` collapsing five error-prone MMA quad-overflow sites into one verified primitive.
+  - **Kill on sight:** 1-line pass-through forwarders (`spark::rescale_o16` calling `ptx::rescale_o16`), speculative virtual hierarchies (`IHeadAdapter` / `Manager` / `Factory`) for 2–3 closed variants (use `enum class` + value `struct` + exhaustive `switch`), and splitting a linear 40-line `validate -> plan -> launch` sequence into single-caller methods. Put shared helpers in the owning module (`core/`, `kernels/attn/common/ptx.cuh`, `kernels/linear/int4_common.cuh`, `kernels/linear/blas.h`).
 - **Keep `.h` NVCC-free.** Put host interfaces in `.h` (compiled by `g++`/`clang++`) and `__device__` / PTX templates in `.cuh` (included only by `.cu`).
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (validate → plan → launch), not arbitrary one-line wrappers.
 - **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`) — never `#ifdef` per GPU model in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves to gate instructions an older SM cannot assemble.
+
+```cpp
+// BAD: speculative virtual hierarchy + 1-line pass-through forwarder
+struct IHeadAdapter { virtual ~IHeadAdapter() = default; virtual void apply(float* o) = 0; };
+struct AdapterManager { std::unique_ptr<IHeadAdapter> head; };
+__device__ void rescale_o16(uint32_t (&o)[4], float s) { ptx::rescale_o16(o, s); }
+
+// GOOD: flat value struct + exhaustive switch + RAII lifetime wrapper + direct primitive
+enum class HeadKind { standard, pdd, dwd };
+struct StepHead { HeadKind kind; const void* weights; int pdd_steps; };
+
+void launch_head(const StepHead& h, DeviceBuf& scratch, cudaStream_t s) { // DeviceBuf enforces cudaFree RAII
+  switch (h.kind) {
+    case HeadKind::standard: launch_linear(h.weights, scratch.ptr(), s); break;
+    case HeadKind::pdd:      launch_pdd(h.weights, h.pdd_steps, scratch.ptr(), s); break;
+    case HeadKind::dwd:      launch_dwd(h.weights, scratch.ptr(), s); break;
+  }
+}
+// Inside device kernels: call ptx::rescale_o16(o, s) directly — zero pass-through wrapper.
+```
 
 ## 3. Naming, Types & Units (Zero Stutter)
 
@@ -80,8 +106,19 @@ void ResidencyManagerEnsureVramBudget(size_t s); // Java stutter + unitless `s`
 // GOOD (zero stutter, explicit units, self-documenting)
 bool reuse_kv_stats = false;
 Placement arena::pack_slots(std::span<const Slot> slots, std::size_t align_bytes = 256);
-void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
+void text_encoder::set_vram_budget(Encoder& encoder, std::size_t bytes);
 ```
+
+### Model Pipeline Verbs
+
+Keep lifecycle and execution entry points uniform across every model family (`h3`, `qwen3vl`, future `krea` / `wan` / `flux` / `t5` / `clip`). Use the namespace or class for the noun and one verb for the action; overload on distinct parameter types instead of adding `_tokens`, `_multimodal`, `_host`, `_sheet`, or `_guide` suffixes.
+
+| Role | Namespace / Class | Canonical Verbs | Contract |
+| --- | --- | --- | --- |
+| **Diffusion / DiT** | `models/<family>/dit.h` (`model::`) | `load`, `prepare`, `evaluate`, `render` | `load` weights; `prepare` scratch & layouts; `evaluate` one denoise step; `render` full sampling loop. |
+| **Text / VLM Encoder** | `models/<encoder>/` (`text_encoder::`) | `open`, `load`, `encode` | `open` lazy handle + tokenizer; `load` eager host weights; overloaded `encode(...)` across input shapes (`TokenBatch`, multimodal batch). |
+| **Codecs / VAEs** | `vae::Encoder`, `vae::Decoder`, `vae::ImageDecoder`, `audio_vae::*`, `SolH3DWDHead` | `load`, `encode`, `decode` | Static `T::load(...)` returns `std::unique_ptr<T>` (optional `threads` / `cancel` for background host loads); overloaded `encode(...)` / `decode(...)` on distinct input types. |
+| **Layers** | `nn::` | `forward` (`operator()`) | Stateless layer compute over `nn::Ctx` (`RmsNorm`, `LayerNorm`, `Linear`, `Mlp`). |
 
 ## 4. CUDA & Hot-Loop Discipline
 
@@ -136,6 +173,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
   d_r_ = b.alloc<float>(std::size_t(max_nk) * q_);
   d_y_ = b.alloc<float>(std::size_t(max_n_) * q_);
   ```
+- **CUDA Graph & cache-key completeness.** Every parameter that alters launch topology, strides, or base addresses (`rows`, `qkv_chunk`, `swiglu_chunk`, buffer pointers, `weights_hash`) must live in `GraphKey`. Gate non-capturable paths (streamed weights, dynamic branches) upfront via `check_graph_gate` before `cudaStreamBeginCapture`.
 - **Device kernel hygiene.** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, use vectorized loads (`float4`, `uint4`), and never use STL containers on device.
 
 ## 5. Safety, Assertions & Error Contract

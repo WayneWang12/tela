@@ -47,25 +47,44 @@ std::uint64_t hash_weights(const Model& model) {
         mix_ptr(f.a);
         mix_ptr(f.b);
         mix(std::uint64_t(f.rank));
+        mix(std::uint64_t(f.row_offset));
+        mix(std::uint64_t(f.out_rows));
         mix(std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)));
+        if (f.w1) {
+          mix_ptr(f.w1);
+          mix_ptr(f.w2);
+          mix((std::uint64_t(f.r1) << 32) | std::uint64_t(f.c1));
+          mix((std::uint64_t(f.r2) << 32) | std::uint64_t(f.c2));
+          mix(std::uint64_t(f.swap_kron_halves));
+        }
       }
     }
   }
   return h;
 }
 
+int current_graph_device(const Model& model) {
+  if (model.heap.device() >= 0) return model.heap.device();
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  return dev;
+}
+
 WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {rows, b.qkv_chunk, b.swiglu_chunk, p.weights, p.linear, p.dense, p.sparse};
+  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
+          p.weights, p.linear, p.dense, p.sparse};
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
+      .device = current_graph_device(model),
       .rows = layout.rows,
       .qkv_chunk = b.qkv_chunk,
+      .head_groups = b.head_groups,
       .swiglu_chunk = b.swiglu_chunk,
       .timesteps = b.timesteps,
       .range_count = b.range_count,
@@ -165,6 +184,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
+  if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
 
   const layout::Layout& layout = request.layout;

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::qwenimage::vae::kernels {
+namespace h3::wanvae::kernels {
 
 // Every tensor here is NHWC with a single frame folded away, `stride` counting the channels one
 // pixel occupies, which can exceed `channels` when a convolution wanted them padded to eight.

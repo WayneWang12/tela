@@ -242,13 +242,19 @@ target_link_libraries(h3_qwen3vl PUBLIC h3_common)
 target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_qwen3vl)
 
+add_library(h3_wanvae STATIC
+  src/models/wanvae/blocks.cpp
+  src/models/wanvae/kernels/vae_kernels.cu
+)
+target_link_libraries(h3_wanvae PUBLIC h3_kernels h3_core)
+h3_apply_warnings(h3_wanvae)
+
 add_library(h3_qwenimage STATIC
   src/models/qwenimage/config.cpp
   src/models/qwenimage/dit.cpp
   src/models/qwenimage/kernels/joint.cu
   src/models/qwenimage/kernels/latent.cu
   src/models/qwenimage/kernels/modulation.cu
-  src/models/qwenimage/kernels/vae_kernels.cu
   src/models/qwenimage/layout.cpp
   src/models/qwenimage/pipeline.cpp
   src/models/qwenimage/prompt_format.cpp
@@ -257,7 +263,7 @@ add_library(h3_qwenimage STATIC
   src/models/qwenimage/vae_config.cpp
   src/models/qwenimage/weights.cpp
 )
-target_link_libraries(h3_qwenimage PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
+target_link_libraries(h3_qwenimage PUBLIC h3_wanvae h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
 h3_apply_warnings(h3_qwenimage)
 
 add_library(h3_krea2 STATIC
@@ -267,9 +273,10 @@ add_library(h3_krea2 STATIC
   src/models/krea2/layout.cpp
   src/models/krea2/prompt_format.cpp
   src/models/krea2/schedule.cpp
+  src/models/krea2/vae.cpp
   src/models/krea2/weights.cpp
 )
-target_link_libraries(h3_krea2 PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
+target_link_libraries(h3_krea2 PUBLIC h3_wanvae h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
 h3_apply_warnings(h3_krea2)
 
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
@@ -553,6 +560,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
   h3_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp h3_qwenimage)
   h3_add_test(l0 krea2_dit tests/l0/krea2_dit.cpp h3_krea2)
+  h3_add_test(l0 krea2_vae tests/l0/krea2_vae.cpp h3_krea2)
   h3_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp h3_qwenimage)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)

@@ -1,10 +1,10 @@
-#include "models/qwenimage/kernels/vae_kernels.h"
+#include "models/wanvae/kernels/vae_kernels.h"
 
 #include "core/check.h"
 
 #include <cmath>
 
-namespace h3::qwenimage::vae::kernels {
+namespace h3::wanvae::kernels {
 namespace {
 
 constexpr int k_threads = 256;

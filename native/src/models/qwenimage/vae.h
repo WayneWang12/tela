@@ -3,7 +3,7 @@
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
-#include "kernels/conv/conv.h"
+#include "models/wanvae/blocks.h"
 
 #include <cuda_fp16.h>
 
@@ -14,19 +14,18 @@
 
 namespace h3::qwenimage::vae {
 
-// Qwen-Image 2.1 reuses Wan 2.2's causal 3D autoencoder, and a still image folds every causal
-// convolution's single frame away: the reference's own image specialisation refuses a feature
-// cache, which is what gates the temporal convolutions, so the `time_conv` weights in the
-// checkpoint never run. What is left is the 2D stack this file implements.
+// Qwen-Image 2.1 reuses Wan 2.2's causal 3D autoencoder. The blocks it is built from are shared
+// with Wan 2.1's, which Krea 2 decodes with, so they live in `models/wanvae`; what this file holds
+// is the 2.2 stage graph and its naming.
 inline constexpr int k_spatial_ratio = 16;
 
-// cuBLASLt's conv tiles want channels in multiples of eight; only the image's own four (RGB plus
-// alpha) fall short, exactly as they do in the full model.
-inline constexpr int k_channel_align = 8;
-
-constexpr int padded_channels(int c) noexcept {
-  return (c + k_channel_align - 1) / k_channel_align * k_channel_align;
-}
+using wanvae::Act;
+using wanvae::Attention;
+using wanvae::Conv;
+using wanvae::padded_channels;
+using wanvae::Pool;
+using wanvae::Resnet;
+using wanvae::Tap;
 
 struct Config {
   int image_channels = 0;     // 4: RGB plus the alpha a photo pipeline pads opaque
@@ -50,23 +49,6 @@ bool is_vae_checkpoint(const Safetensors& st);
 // rather than the checkpoint, so they are constants here, keyed to `z_dim` 64.
 std::span<const float> latents_mean();
 std::span<const float> latents_std();
-
-struct Conv {
-  conv::Weight w{};
-  int in_dim = 0, out_dim = 0, taps = 0;  // `taps` is the spatial kernel: 1 or 3
-};
-
-struct Resnet {
-  const __half* norm1 = nullptr;
-  const __half* norm2 = nullptr;
-  Conv conv1{}, conv2{}, shortcut{};
-  bool has_shortcut = false;
-};
-
-struct Attention {
-  const __half* norm = nullptr;
-  Conv to_qkv{}, proj{};
-};
 
 // One down or up stage. The encoder downsamples with a strided convolution and adds an
 // average-pooled shortcut; the decoder upsamples nearest-neighbour then convolves and adds a
@@ -98,11 +80,6 @@ struct Weights {
   const float* std_dev = nullptr;
   const float* inv_std = nullptr;
 };
-
-// Optional per-stage observation, which the parity test uses to localise a mismatch rather than
-// bisect a five-stage stack by hand. Rendering passes nothing and pays nothing.
-using Tap = void (*)(void* user, const char* name, const __half* data, int height, int width, int channels,
-                     int stride);
 
 std::size_t vram_bytes(const Config& cfg);
 Weights load(const Safetensors& st, const Config& cfg, Heap& heap, cudaStream_t stream);

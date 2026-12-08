@@ -551,6 +551,8 @@ struct Stack {
   std::vector<float2> rope;
   bool capture_saliency = false;
   int capture_prompt_begin = 0, capture_clip_rows = 0;
+  // Layers whose output is kept, in layer terms rather than the reference's hidden-state numbering.
+  std::vector<int> taps;
 };
 
 template <class OnVision, class OnText>
@@ -816,6 +818,7 @@ struct Layout {
     attn_l40,
     rope,
     indices,
+    taps,
     count
   };
   std::vector<Slot> slots = std::vector<Slot>(count);
@@ -852,6 +855,8 @@ Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan
   l.slots[Layout::attn_l40] = lm(attn_bytes);
   l.slots[Layout::rope] = lm(s.rope.size() * sizeof(float2));
   l.slots[Layout::indices] = all(index_bytes(s));
+  // Written layer by layer and read once at the end, so it has to outlive the whole layer loop.
+  l.slots[Layout::taps] = Slot{s.taps.size() * std::size_t(s.rows) * rbytes, 1, 2};
   l.placed = arena::pack_slots(l.slots);
   return l;
 }
@@ -859,6 +864,7 @@ Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan
 struct PassOut {
   std::vector<__nv_bfloat16> states;
   std::vector<float> attn_l24, attn_l40;
+  std::vector<__nv_bfloat16> taps;
 };
 
 template <class RunLayerFn>
@@ -1051,6 +1057,10 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
       }
       scatter(Scatter::add, h_ptr, ds_ptr, vision, int(s.vision.size()), cfg.hidden, stream);
     }
+    for (std::size_t j = 0; j < s.taps.size(); ++j) {
+      if (s.taps[j] == layer)
+        tap_states(h_ptr, s.rows, cfg.hidden, int(j), int(s.taps.size()), bf(Layout::taps), stream);
+    }
   };
 
   if (pinned_ring) {
@@ -1103,6 +1113,7 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
 
   PassOut out;
   out.states.resize(std::size_t(s.rows) * cfg.hidden);
+  if (!s.taps.empty()) out.taps.resize(s.taps.size() * std::size_t(s.rows) * cfg.hidden);
   if (kv_bytes > 0) prefix_kv.resize(kv_bytes / sizeof(__nv_bfloat16));
   if (s.capture_saliency) {
     const std::size_t n = std::size_t(cached_rows) + s.capture_clip_rows;
@@ -1111,6 +1122,9 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   }
   {
     gpu::StreamSyncGuard d2h_guard{stream};
+    if (!out.taps.empty())
+      CUDA_CHECK(cudaMemcpyAsync(out.taps.data(), at(Layout::taps), out.taps.size() * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToHost, stream));
     if (s.capture_saliency) {
       const std::size_t n = out.attn_l24.size();
       CUDA_CHECK(cudaMemcpyAsync(out.attn_l24.data(), cap.l24, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1519,12 +1533,15 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   return std::max(phase0, phase2);
 }
 
-std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
-  if (batch.ids.empty()) return {};
+namespace {
+
+// Lays one batch of already-tokenised rows out as a single-segment pass. Shared by the two entry
+// points that differ only in which of the pass's outputs they keep.
+Stack stack_for(Encoder& e, const TokenBatch& batch) {
   const Config& cfg = e.cfg;
   const int rows = int(batch.ids.size());
   if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
-    throw std::invalid_argument("text_encoder::encode_tokens: pictures, grids, and vision_spans sizes must match");
+    throw std::invalid_argument("text_encoder: pictures, grids, and vision_spans sizes must match");
   }
 
   std::vector<float> default_positions;
@@ -1536,7 +1553,7 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
     }
     pos_span = default_positions;
   } else if (pos_span.size() != std::size_t(3) * rows) {
-    throw std::invalid_argument("text_encoder::encode_tokens: positions length must equal 3 * rows");
+    throw std::invalid_argument("text_encoder: positions length must equal 3 * rows");
   }
 
   Stack s;
@@ -1548,16 +1565,16 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
     const auto [begin, end] = batch.vision_spans[i];
     const Grid& g = batch.grids[i];
     if (begin < 0 || begin > end || end > rows)
-      throw std::invalid_argument("text_encoder::encode_tokens: vision span out of bounds");
+      throw std::invalid_argument("text_encoder: vision span out of bounds");
     if (g.h <= 0 || g.w <= 0 || (g.h % cfg.spatial_merge) != 0 || (g.w % cfg.spatial_merge) != 0)
-      throw std::invalid_argument("text_encoder::encode_tokens: invalid vision grid");
+      throw std::invalid_argument("text_encoder: invalid vision grid");
     const int expected = (g.h / cfg.spatial_merge) * (g.w / cfg.spatial_merge);
     if (end - begin != expected)
-      throw std::invalid_argument("text_encoder::encode_tokens: vision span length != merged grid count");
+      throw std::invalid_argument("text_encoder: vision span length != merged grid count");
     s.spans.push_back({batch.pictures[i], batch.pictures[i], g});
     for (int r = begin; r < end; ++r) {
       if (is_vision[std::size_t(r)])
-        throw std::invalid_argument("text_encoder::encode_tokens: overlapping vision spans");
+        throw std::invalid_argument("text_encoder: overlapping vision spans");
       is_vision[std::size_t(r)] = 1;
       s.vision.push_back(r);
     }
@@ -1571,10 +1588,38 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
     }
   }
   s.rope = rope(pos_span, rows, cfg);
+  return s;
+}
 
+}
+
+std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
+  if (batch.ids.empty()) return {};
+  Stack s = stack_for(e, batch);
   std::vector<__nv_bfloat16> empty_kv;
   PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream);
   return std::move(pass.states);
+}
+
+std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TokenBatch& batch,
+                                       std::span<const int> hidden_state_indices, cudaStream_t stream) {
+  if (batch.ids.empty() || hidden_state_indices.empty()) return {};
+  const Config& cfg = e.cfg;
+  Stack s = stack_for(e, batch);
+  s.taps.reserve(hidden_state_indices.size());
+  for (int index : hidden_state_indices) {
+    // Index 0 is the embedding output, which no layer produces, and index `layers` is the final
+    // normed state -- that one is what `encode_tokens` returns.
+    if (index <= 0 || index >= cfg.layers)
+      throw std::invalid_argument("text_encoder::encode_taps: hidden state " + std::to_string(index) +
+                                  " is not a layer output of a " + std::to_string(cfg.layers) +
+                                  "-layer encoder");
+    s.taps.push_back(index - 1);
+  }
+
+  std::vector<__nv_bfloat16> empty_kv;
+  PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, /*apply_final_norm=*/false, stream);
+  return std::move(pass.taps);
 }
 
 Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture> sheets,

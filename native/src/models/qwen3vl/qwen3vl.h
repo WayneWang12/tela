@@ -310,6 +310,17 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 
 std::vector<__nv_bfloat16> encode_tokens(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
 
+// Encodes one batch and returns a stack of tapped hidden states instead of the final ones:
+// `[rows * taps, hidden]`, all of a token's tapped layers together, then the next token's. That is
+// the order a model conditioning on several encoder depths at once reads them in.
+//
+// `hidden_state_indices` follows the reference's own `hidden_states` numbering, where 0 is the
+// embedding output and `i` is the input to layer `i` -- so the states a checkpoint's tap list names
+// go in verbatim, with no off-by-one to get wrong. The final normed state is not a tap; ask for it
+// with `encode_tokens`.
+std::vector<__nv_bfloat16> encode_taps(Encoder& encoder, const TokenBatch& batch,
+                                       std::span<const int> hidden_state_indices, cudaStream_t stream);
+
 Batch encode_multimodal(Encoder& encoder, const Tokens& head_tokens, std::span<const Picture> sheets,
                         std::span<const Tokens> clip_tokens, std::span<const Clip> clips,
                         std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true);
@@ -340,6 +351,8 @@ void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows,
                           __nv_bfloat16* out, cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
+void tap_states(const float* h, int rows, int hidden, int tap, int taps, __nv_bfloat16* out,
+                cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
                      cudaStream_t stream);
 void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* prefix_k, int cached_rows, int clip_rows,

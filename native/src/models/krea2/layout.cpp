@@ -60,10 +60,20 @@ std::vector<float2> rope_table(const Config& cfg, const Layout& layout) {
     where[std::size_t(r)] = {0, image / layout.grid.width, image % layout.grid.width};
   }
   int at = layout.split();
+  // `beside` references stack to the right of the target and of each other, so where the next one
+  // starts depends on how wide the last one was.
+  int beside_at = layout.grid.width;
   for (std::size_t i = 0; i < layout.refs.size(); ++i) {
     const Grid& g = layout.refs[i];
-    for (int k = 0; k < g.tokens(); ++k)
-      where[std::size_t(at + k)] = {int(i) + 1, k / g.width, k % g.width};
+    const int col0 = g.place == Place::beside ? beside_at : 0;
+    if (g.place == Place::beside) beside_at += g.width;
+    for (int k = 0; k < g.tokens(); ++k) {
+      const int row = k / g.width, col = k % g.width;
+      where[std::size_t(at + k)] = g.place == Place::bag
+                                      ? Where{int(i) + 1, (layout.grid.height - 1) / 2,
+                                              (layout.grid.width - 1) / 2}
+                                      : Where{int(i) + 1, row, col0 + col};
+    }
     at += g.tokens();
   }
 

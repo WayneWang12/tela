@@ -54,6 +54,15 @@ void apply_extra(Options& opts, std::string_view pair) {
     opts.ref_megapixels = mp;
     return;
   }
+  if (key == "ref-place" || key == "ref-place-a") {
+    h3::krea2::Place place{};
+    if (value == "aligned") place = h3::krea2::Place::aligned;
+    else if (value == "beside") place = h3::krea2::Place::beside;
+    else if (value == "bag") place = h3::krea2::Place::bag;
+    else fail(key, value, "aligned, beside, or bag");
+    (key == "ref-place" ? opts.ref_place : opts.ref_place_a) = place;
+    return;
+  }
   if (key == "ref-boost" || key == "ref-boost-a") {
     const double w = read_number(key, value);
     // Zero is a reference the image cannot see, which is a thing someone may want to measure; the

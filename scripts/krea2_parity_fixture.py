@@ -77,16 +77,32 @@ def position_ids(text_len, image_len):
     return ids
 
 
-def ref_position_ids(text_len, image_len, ref_grids):
+def ref_position_ids(text_len, image_len, ref_grids, places=None, target_grid=None):
     """The reference span's rotary coordinates: each reference sits at frame index `i + 1` with its
     own height/width grid counted from zero, which is what tells it apart from the target when the
-    two grids overlap."""
+    two grids overlap.
+
+    `places` says whether they overlap at all, one entry per reference. `aligned` leaves the grid on
+    the target's own, which is what the adapters were trained on. `beside` shifts it to the right of
+    the target and of any earlier `beside`, so it shares no position with the target and the model is
+    free to re-pose what it reads. `bag` puts every token at the target's centre, so only the
+    reference's content says anything."""
     rows = [position_ids(text_len, image_len)]
-    for index, (h, w) in enumerate(ref_grids):
+    places = places or ["aligned"] * len(ref_grids)
+    th, tw = target_grid or (0, 0)
+    beside_at = tw
+    for index, ((h, w), place) in enumerate(zip(ref_grids, places)):
         ids = torch.zeros(h * w, 3, dtype=torch.float32)
         ids[:, 0] = float(index + 1)
-        ids[:, 1] = torch.arange(h).repeat_interleave(w).float()
-        ids[:, 2] = torch.arange(w).repeat(h).float()
+        if place == "bag":
+            ids[:, 1] = float((th - 1) // 2)
+            ids[:, 2] = float((tw - 1) // 2)
+        else:
+            col0 = beside_at if place == "beside" else 0
+            if place == "beside":
+                beside_at += w
+            ids[:, 1] = torch.arange(h).repeat_interleave(w).float()
+            ids[:, 2] = torch.arange(w).repeat(h).float() + float(col0)
         rows.append(ids)
     return torch.cat(rows, dim=0)
 
@@ -424,6 +440,18 @@ def main():
             mask=ref_boost_mask(ref_ids.shape[0], split, REF_GRIDS, BOOSTS, device),
         )
     ref_capture["boosted.output.sample"] = boosted_out
+    captured.clear()
+
+    # The scene kept on the target's grid and the subject moved beside it, which is the placement a
+    # character sheet wants: sharing no position with the target leaves the model free to re-pose it.
+    placed_ids = ref_position_ids(
+        TEXT_VALID, LATENT_H * LATENT_W, REF_GRIDS,
+        places=["aligned", "beside"], target_grid=(LATENT_H, LATENT_W),
+    ).to(device)
+    with torch.no_grad():
+        placed_out = forward_with_refs(model, hidden, ref_tokens, trimmed, timestep, placed_ids, split)
+    ref_capture["placed.output.sample"] = placed_out
+    ref_capture["placed.input.position_ids"] = placed_ids
     captured.clear()
 
     # Isolation shifts the output only at one remove -- through the keys the target attends to --

@@ -135,6 +135,19 @@ void test_how_references_reach_the_blocks() {
   for (const char* bad_w : {"ref-boost=-1", "ref-boost=1001", "ref-boost=x", "ref-boost-a=-0.5"})
     require(refusal({bad_w}).find("ref-boost") != std::string::npos,
             std::string(bad_w) + " is refused by name");
+
+  require(resolve({}).ref_place == h3::krea2::Place::aligned &&
+              resolve({}).ref_place_a == h3::krea2::Place::aligned,
+          "unset, every reference sits where the adapters were trained to find it");
+  require(resolve({"ref-place=beside"}).ref_place == h3::krea2::Place::beside,
+          "--ref-place moves the subject off the target's grid");
+  require(resolve({"ref-place=beside"}).ref_place_a == h3::krea2::Place::aligned,
+          "and leaves the scene aligned");
+  require(resolve({"ref-place-a=bag"}).ref_place_a == h3::krea2::Place::bag,
+          "--ref-place-a discards the scene's own layout");
+  for (const char* bad_p : {"ref-place=left", "ref-place=", "ref-place-a=ALIGNED"})
+    require(refusal({bad_p}).find("ref-place") != std::string::npos,
+            std::string(bad_p) + " is refused by name");
 }
 
 }

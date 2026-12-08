@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/options.h"
+#include "models/krea2/layout.h"
 
 #include <filesystem>
 #include <string_view>
@@ -55,6 +56,13 @@ struct Options : engine::Options {
   // image stops being a render of the prompt and becomes a copy of the reference.
   float ref_boost = 1.0f;
   float ref_boost_a = 1.0f;
+  // Where the references sit on the rotation's height and width axes, under the same convention as
+  // the weights: the last reference is the subject and any earlier one the scene. `aligned` is what
+  // the adapters were trained on and is what keeps a skeleton or an empty scene where it is;
+  // `beside` shares no position with the target, which leaves the model free to re-pose what it
+  // reads off a character sheet.
+  h3::krea2::Place ref_place = h3::krea2::Place::aligned;
+  h3::krea2::Place ref_place_a = h3::krea2::Place::aligned;
 };
 
 Options resolve(const engine::Options& base);

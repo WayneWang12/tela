@@ -599,6 +599,8 @@ tela render --checkpoint krea2_raw_bf16.safetensors --distilled off \
 | `--ref-kv-cache <on\|off>` | `off` | How the references reach the blocks. Off, they ride in the sequence and see the prompt, the noisy image, and each other. On, they are encoded once into keys and values and see only each other. |
 | `--ref-boost <w>` | `1.0` | What the last reference's keys count for against everything else the image attends to. The last reference is the subject; see below for the scale. |
 | `--ref-boost-a <w>` | `1.0` | The same for every earlier reference, which the convention takes as the scene. |
+| `--ref-place <mode>` | `aligned` | Where the last reference sits on the rotation's height and width axes. `aligned` is the target's own grid, which is what the adapters were trained on and what keeps a skeleton or an empty scene where it is. `beside` shares no position with the target, which leaves the model free to re-pose what it reads off a character sheet. `bag` puts every token at the target's centre, so only the reference's content says anything. |
+| `--ref-place-a <mode>` | `aligned` | The same for every earlier reference. |
 | `--canvas <path>` | — | The picture to repaint into. Required by `--mask`. |
 | `--mask <path>` | — | Where to repaint: white repaints, black keeps. Required to be paired with `--canvas`. |
 | `--denoise <0..1>` | `1.0` | How much of the schedule to run, ComfyUI's rule: `int(steps / denoise)` steps, of which the last `steps` are taken. |

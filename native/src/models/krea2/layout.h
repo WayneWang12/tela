@@ -4,15 +4,33 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <vector>
 
 namespace h3::krea2 {
 
 // The latent image's extent in transformer tokens: one token per `patch_size`-square patch of the
 // autoencoder's latent grid, so a `H x W` pixel image at an 8x autoencoder is `H/16 x W/16` here.
+// Where a reference's tokens sit on the height and width axes of the rotation, which is how the
+// model is told whether to keep the reference where it is or to put it somewhere new. The target
+// is always `aligned`, trivially, since it is what the others are aligned against.
+enum class Place : std::uint8_t {
+  // Token for token on the target's own grid, which is what the adapters were trained on: the model
+  // is being asked to keep what is there where it is, as a skeleton or an empty scene wants.
+  aligned,
+  // To the right of the target and of any earlier `beside`, overlapping nothing. Sharing no
+  // position with the target leaves the model free to re-pose what it reads, which is what a
+  // dressed-character sheet wants.
+  beside,
+  // Every token at the target's centre, so the reference's own layout says nothing and only its
+  // content decides what it is worth. Experimental upstream, and kept so here.
+  bag,
+};
+
 struct Grid {
   int height = 0;
   int width = 0;
+  Place place = Place::aligned;
 
   constexpr int tokens() const noexcept { return height * width; }
 };
@@ -33,7 +51,7 @@ struct Layout {
   // clean rather than noisy, so the sampler never reads their lanes back; what they contribute is
   // attention keys. The frame axis of the rotation is what keeps them apart from the target: the
   // target sits at 0 and reference `i` at `i + 1`, which is how the trained adapter tells them
-  // apart when their height and width grids overlap.
+  // apart when their height and width grids overlap -- and `Grid::place` decides whether they do.
   std::vector<Grid> refs;
 
   constexpr int ref_rows() const noexcept {

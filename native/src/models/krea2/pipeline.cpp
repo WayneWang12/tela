@@ -328,6 +328,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   std::vector<Grid> ref_grids;
   ref_grids.reserve(refs.size());
   for (const Reference& r : refs) ref_grids.push_back(r.grid());
+  // The last reference is the subject and any earlier one the scene, the same way the weights read.
+  for (std::size_t i = 0; i < ref_grids.size(); ++i)
+    ref_grids[i].place = (i + 1 == ref_grids.size()) ? opts.ref_place : opts.ref_place_a;
   const Layout plan = Layout::plan(text.rows, grid, ref_grids);
   const int image_rows = grid.tokens();
   const std::size_t image_floats = std::size_t(image_rows) * std::size_t(cfg.patch_elems());

@@ -166,11 +166,48 @@ void test_boost_weights_land_on_their_own_references() {
   }
 }
 
+// Placement is rotation coordinates, and the whole point of `beside` is that it shares none with
+// the target. Checked through the one thing that reads them.
+void test_placement_moves_a_reference_off_the_target() {
+  const krea2::Config cfg = fixture_config();
+  const krea2::Grid target{4, 6};
+
+  auto columns_of = [&](krea2::Place place) {
+    krea2::Layout layout = krea2::Layout::plan(5, target, {{2, 3}});
+    layout.refs.back().place = place;
+    // Two layouts that differ only in placement give the same table exactly when the coordinates
+    // agree, so comparing tables is comparing the coordinates.
+    return krea2::rope_table(cfg, layout);
+  };
+  auto same = [](const std::vector<float2>& a, const std::vector<float2>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (a[i].x != b[i].x || a[i].y != b[i].y) return false;
+    return true;
+  };
+
+  const std::vector<float2> aligned = columns_of(krea2::Place::aligned);
+  require(same(columns_of(krea2::Place::aligned), aligned), "the table is a function of the layout");
+  require(!same(columns_of(krea2::Place::beside), aligned), "beside is not where aligned is");
+  require(!same(columns_of(krea2::Place::bag), aligned), "nor is bag");
+  require(!same(columns_of(krea2::Place::beside), columns_of(krea2::Place::bag)),
+          "and the two are not each other");
+
+  // The target's own rows are untouched by where a reference went: only the reference moved.
+  const krea2::Layout layout = krea2::Layout::plan(5, target, {{2, 3}});
+  const std::size_t pairs = std::size_t(cfg.head_dim / 2);
+  const std::vector<float2> beside = columns_of(krea2::Place::beside);
+  for (std::size_t r = 0; r < std::size_t(layout.split()) * pairs; ++r)
+    require(aligned[r].x == beside[r].x && aligned[r].y == beside[r].y,
+            "text and image rows sit where they always did");
+}
+
 int main() {
   return check::run("krea2_layout", [] {
     test_rows_are_text_then_image();
     test_refuses_an_empty_request();
     test_boost_weights_land_on_their_own_references();
+    test_placement_moves_a_reference_off_the_target();
     test_rope_matches_reference(check::data("krea2/parity/krea2_block_fixture.safetensors"));
   });
 }

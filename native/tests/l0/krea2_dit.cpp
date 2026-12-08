@@ -197,6 +197,42 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
                 std::to_string(against_plain.rel_l2) + " vs " + std::to_string(be.rel_l2) + ")");
   }
 
+  // Placement: the scene kept on the target's grid and the subject moved beside it. The rotation is
+  // the only thing that changes, so this is really a check that the layout puts a `beside` reference
+  // where the reference implementation puts it -- off by one column and the velocity is wrong
+  // everywhere, which is why the positions are compared directly as well as the output.
+  {
+    krea2::Layout placed = layout;
+    placed.refs.back().place = krea2::Place::beside;
+
+    const std::vector<float> want_ids = read_floats(st, "placed.input.position_ids");
+    const std::vector<float2> placed_rope = krea2::rope_table(cfg, placed);
+    require(want_ids.size() == std::size_t(placed.rows()) * 3, "the fixture's placed ids cover the sequence");
+
+    // That the fixture is testing what it says it is: the subject's columns start at the target's
+    // width, and the scene's still start at zero. Without this the output comparison below could
+    // pass two runs that both placed everything aligned.
+    const std::size_t subject0 = std::size_t(placed.split() + placed.refs.front().tokens());
+    require(int(want_ids[subject0 * 3 + 2]) == layout.grid.width,
+            "the reference starts the subject at the target's width");
+    require(int(want_ids[std::size_t(placed.split()) * 3 + 2]) == 0, "and leaves the scene at zero");
+
+    float2* placed_rope_dev = upload(heap, placed_rope, stream);
+    auto* placed_out = static_cast<__nv_bfloat16*>(heap.alloc(
+        std::size_t(image_rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
+    nn::Ctx qc = nn::Ctx::over(scratch_dev, scratch, stream);
+    krea2::forward(qc, cfg, w, placed, time_dev, zero_dev, {joint_dev, placed.rows(), cfg.hidden},
+                   placed_rope_dev, {}, krea2::Boost{}, {placed_out, image_rows, cfg.patch_elems()});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const std::vector<float> want_placed = read_floats(st, "placed.output.sample");
+    const Err pe = compare(download(placed_out, std::size_t(image_rows) * std::size_t(cfg.patch_elems())),
+                           want_placed);
+    std::printf("  refs beside   : rel_l2=%.4e worst=%.4e\n", pe.rel_l2, pe.worst);
+    require(std::isfinite(pe.rel_l2) && pe.rel_l2 < 2e-2,
+            "the beside placement matches the fp32 reference (rel_l2 " + std::to_string(pe.rel_l2) + ")");
+  }
+
   // The cached mode: the references are encoded once into keys and values, and the sampling pass
   // carries only text and target. The cache itself is what the comparison rests on -- isolating
   // the references shifts the final image by less than bf16's own error over four blocks, so an

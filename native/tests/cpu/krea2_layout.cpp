@@ -17,8 +17,8 @@ using check::require;
 // What scripts/krea2_parity_fixture.py dumps: a 4x6 token grid behind seven text rows, with the
 // miniature rope axes (8, 12, 12) tiling a 32-wide head at theta 1000.
 constexpr int k_grid_h = 4, k_grid_w = 6, k_text_rows = 7;
-constexpr int k_head_dim = 32;
-constexpr std::array<int, 3> k_axes = {8, 12, 12};
+constexpr int k_head_dim = 128;
+constexpr std::array<int, 3> k_axes = {32, 48, 48};
 
 std::vector<float> read_floats(const Safetensors& st, const std::string& name) {
   const TensorView& v = st.at(name);

@@ -7,7 +7,6 @@
 namespace h3::krea2 {
 
 // Not in the checkpoint, so they are constants here, taken from the reference model's own defaults.
-inline constexpr int k_timestep_dim = 256;
 // Six per block: scale, shift and gate, once before attention and once before the feed-forward.
 inline constexpr int k_mod_parts = 6;
 // Two for the final layer: scale and shift, no gate.
@@ -29,6 +28,8 @@ struct Config {
   int ffn = 0;
   int latent_channels = 0;
   int patch_size = k_patch_size;
+  // The width of the sinusoidal flow-time encoding, which is `tmlp.0`'s input.
+  int timestep_dim = 0;
 
   // The text tower: a stack of `text_layers` hidden states tapped from the text encoder, fused into
   // one sequence before it ever reaches a transformer block.

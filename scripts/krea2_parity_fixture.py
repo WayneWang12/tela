@@ -7,6 +7,14 @@ outputs are captured so a mismatch localises to one layer instead of the whole s
 The flat-name mapping is not guessed: `--check <real checkpoint>` asserts that the names this
 script writes are exactly the names the shipped Krea 2 checkpoint uses, once block indices are
 normalised. A rename that drifts fails here rather than halfway through a 28-block port.
+
+Two forwards are dumped. The first pads the text to seven tokens and passes the key-padding mask,
+the way the reference pipeline does when it batches prompts of different lengths. The second passes
+only the five real tokens and no mask at all, which is what tela does -- it encodes one prompt, so
+it has nothing to pad. The script asserts the two agree on the output, which is what licenses tela
+not implementing a key-padding mask: a padded row is excluded as a key everywhere and its own lane
+is dropped at the output slice, so leaving it out is the same arithmetic. The unpadded run's
+activations are stored under `nopad.` and are the oracle the C++ port is measured against.
 """
 
 import argparse
@@ -25,21 +33,25 @@ CFG = dict(
     # Four, not two: a block that reads the wrong block's state still looks almost right with two of
     # them, and that bug shipped once already in the Qwen-Image port.
     num_layers=4,
-    attention_head_dim=32,
-    # 4 query heads over 2 key/value heads, so the fixture actually exercises grouped-query attention
-    # the way the real 48/12 split does.
+    # The production head width, not a toy one: the rotary pairing, the attention kernel's
+    # eight-channel loads and the axis tiling all live on this axis, so shrinking it is exactly
+    # where a port would hide a bug. Four query heads over two key/value heads keeps the model
+    # small while still exercising grouped-query attention the way the real 48/12 split does.
+    attention_head_dim=128,
     num_attention_heads=4,
     num_key_value_heads=2,
     intermediate_size=96,
     timestep_embed_dim=64,
-    text_hidden_dim=40,
+    # 256 over two heads, so the text tower's heads are 128 wide like the real 2560-over-20 tower
+    # and like the image tower here -- the attention kernel is specialised per head width.
+    text_hidden_dim=256,
     num_text_layers=3,
     text_num_attention_heads=2,
     text_num_key_value_heads=2,
     text_intermediate_size=80,
     num_layerwise_text_blocks=2,
     num_refiner_text_blocks=2,
-    axes_dims_rope=(8, 12, 12),
+    axes_dims_rope=(32, 48, 48),
     rope_theta=1000.0,
     norm_eps=1e-5,
 )
@@ -48,6 +60,14 @@ CFG = dict(
 # always passes a key-padding mask, so a fixture without one would not cover the mask at all.
 LATENT_H, LATENT_W = 4, 6
 TEXT_LEN, TEXT_VALID = 7, 5
+
+
+def position_ids(text_len, image_len):
+    """Text rows carry no position; image rows carry the (t, h, w) latent-grid coordinate."""
+    ids = torch.zeros(text_len + image_len, 3, dtype=torch.float32)
+    ids[text_len:, 1] = torch.arange(LATENT_H).repeat_interleave(LATENT_W).float()
+    ids[text_len:, 2] = torch.arange(LATENT_W).repeat(LATENT_H).float()
+    return ids
 
 
 def build_inputs(device):
@@ -60,18 +80,11 @@ def build_inputs(device):
     mask = torch.zeros(1, TEXT_LEN, dtype=torch.bool)
     mask[0, :TEXT_VALID] = True
 
-    # Text rows carry no position; image rows carry the (t, h, w) latent-grid coordinate.
-    ids = torch.zeros(TEXT_LEN + image_len, 3, dtype=torch.float32)
-    rows = torch.arange(LATENT_H).repeat_interleave(LATENT_W)
-    cols = torch.arange(LATENT_W).repeat(LATENT_H)
-    ids[TEXT_LEN:, 1] = rows.float()
-    ids[TEXT_LEN:, 2] = cols.float()
-
     return (
         hidden.to(device),
         encoder.to(device),
         torch.tensor([0.7], dtype=torch.float32, device=device),
-        ids.to(device),
+        position_ids(TEXT_LEN, image_len).to(device),
         mask.to(device),
     )
 
@@ -226,6 +239,38 @@ def main():
             return_dict=False,
         )[0]
 
+    # The run tela actually reproduces: the real tokens only, and no mask to carry.
+    padded = dict(captured)
+    captured.clear()
+    trimmed = encoder[:, :TEXT_VALID].contiguous()
+    trimmed_ids = position_ids(TEXT_VALID, LATENT_H * LATENT_W).to(device)
+    with torch.no_grad():
+        nopad_out = model(
+            hidden_states=hidden,
+            encoder_hidden_states=trimmed,
+            timestep=timestep,
+            position_ids=trimmed_ids,
+            encoder_attention_mask=None,
+            return_dict=False,
+        )[0]
+
+    gap = (out - nopad_out).abs().max().item()
+    scale = out.abs().max().item()
+    print(f"padded vs unpadded output: absmax gap {gap:.3e} against a signal of {scale:.3e}")
+    # fp32 reductions over a differently sized key axis reassociate, so this is not bit-exact; it
+    # has to be rounding, not structure. Anything larger means dropping the padding changed the
+    # answer, and tela's no-mask shortcut would be wrong.
+    if gap > 2e-4 * max(scale, 1.0):
+        raise SystemExit(f"dropping the padding changed the output by {gap:.3e}; the no-mask path is unsound")
+
+    nopad = {f"nopad.{k}": v for k, v in captured.items()}
+    nopad["nopad.output.sample"] = nopad_out
+    nopad["nopad.input.encoder_hidden_states"] = trimmed
+    nopad["nopad.input.position_ids"] = trimmed_ids
+    captured.clear()
+    captured.update(padded)
+    captured.update(nopad)
+
     flat = to_flat(model.state_dict())
     if args.check:
         check_names(flat, args.check)
@@ -261,7 +306,7 @@ def main():
     print(f"  joint seq len = {captured['block_out.0'].shape[1]}")
     print(f"  output.sample = {tuple(out.shape)}  absmax={out.abs().max():.6f}")
     for name in sorted(tensors):
-        if name.startswith(("stage.", "block_out.", "txt_")):
+        if name.startswith(("stage.", "block_out.", "txt_", "nopad.")):
             t = tensors[name]
             print(f"  {name:<26} {tuple(t.shape)}  absmax={t.abs().max():.6f}")
 

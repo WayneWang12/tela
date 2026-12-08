@@ -25,6 +25,9 @@ constexpr int k_dim = 256, k_hd = 128, k_heads = 2, k_kv_heads = 1, k_ffn = 16;
 constexpr int k_blocks = 2, k_latent = 4, k_patch = krea2::k_patch_size;
 constexpr int k_text_dim = 128, k_text_hd = 64, k_text_heads = 2, k_text_kv = 1, k_text_ffn = 24;
 constexpr int k_text_layers = 3, k_layerwise = 2, k_refiner = 2;
+// Not 256: the width of the flow-time sinusoid comes out of `tmlp.0`, so a fixture that reuses the
+// real model's 256 could not tell a derived value from a hardcoded one.
+constexpr int k_timestep_dim = 64;
 
 struct Builder {
   std::vector<std::pair<std::string, TensorView>> tensors;
@@ -82,7 +85,7 @@ Builder whole() {
 
   b.add("first.weight", {k_dim, patch_elems});
   b.add("first.bias", {k_dim});
-  b.add("tmlp.0.weight", {k_dim, krea2::k_timestep_dim});
+  b.add("tmlp.0.weight", {k_dim, k_timestep_dim});
   b.add("tmlp.0.bias", {k_dim});
   b.add("tmlp.2.weight", {k_dim, k_dim});
   b.add("tmlp.2.bias", {k_dim});
@@ -130,6 +133,7 @@ void test_derives_every_dimension(const fs::path& dir) {
   require(cfg.kv_heads == k_kv_heads, "kv_heads = " + std::to_string(cfg.kv_heads));
   require(cfg.head_dim == k_hd, "head_dim = " + std::to_string(cfg.head_dim));
   require(cfg.ffn == k_ffn, "ffn = " + std::to_string(cfg.ffn));
+  require(cfg.timestep_dim == k_timestep_dim, "timestep_dim = " + std::to_string(cfg.timestep_dim));
   require(cfg.latent_channels == k_latent, "latent_channels = " + std::to_string(cfg.latent_channels));
   require(cfg.patch_elems() == k_latent * k_patch * k_patch, "patch_elems folds in patch_size^2");
   require(cfg.q_dim() == k_heads * k_hd && cfg.kv_dim() == k_kv_heads * k_hd,
@@ -177,9 +181,16 @@ void test_refuses_every_malformed_shape(const fs::path& dir) {
   b.drop("txtmlp.0.scale");
   expect_refused(b, scratch(), "txtmlp.0.scale", "a missing text norm names the tensor");
 
+  // 260 rather than something merely odd: the width has to keep a bf16 row 16-byte aligned, which
+  // is eight channels, so a width divisible by 4 but not 8 is the case worth naming.
   b = whole();
-  b.reshape("first.weight", {320, k_latent * k_patch * k_patch});
-  expect_refused(b, scratch(), "multiple of 256", "hidden must be a multiple of 256");
+  b.reshape("first.weight", {260, k_latent * k_patch * k_patch});
+  expect_refused(b, scratch(), "multiple of 8", "hidden must keep bf16 rows aligned");
+
+  b = whole();
+  b.reshape("tmlp.0.weight", {k_dim, 65});
+  expect_refused(b, scratch(), "timestep_dim must be positive and even",
+                 "an odd timestep width has no cosine/sine split");
 
   b = whole();
   b.reshape(block_key(0, "attn.wk.weight"), {3 * k_hd, k_dim});
@@ -234,6 +245,7 @@ void test_reads_the_shipped_checkpoint() {
   require(cfg.blocks == 28, "28 blocks, got " + std::to_string(cfg.blocks));
   require(cfg.hidden == 6144, "hidden 6144, got " + std::to_string(cfg.hidden));
   require(cfg.heads == 48 && cfg.kv_heads == 12, "48 query heads over 12 key/value heads");
+  require(cfg.timestep_dim == 256, "timestep_dim 256, got " + std::to_string(cfg.timestep_dim));
   require(cfg.head_dim == 128, "head_dim 128, got " + std::to_string(cfg.head_dim));
   require(cfg.ffn == 16384, "ffn 16384, got " + std::to_string(cfg.ffn));
   require(cfg.latent_channels == 16, "16 latent channels, got " + std::to_string(cfg.latent_channels));

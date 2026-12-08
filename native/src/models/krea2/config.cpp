@@ -75,9 +75,13 @@ void verify_text_block(const Safetensors& st, const Config& cfg, const char* sta
 
 void verify_dims(const Safetensors& st, const Config& cfg) {
   if (cfg.blocks <= 0) refuse(st, "no transformer blocks found");
-  if (cfg.hidden <= 0 || cfg.hidden % 256 != 0)
-    refuse(st, "hidden must be a positive multiple of 256, got " + std::to_string(cfg.hidden));
-  if (cfg.head_dim <= 0 || cfg.heads * cfg.head_dim != cfg.hidden)
+  // Every width here has to keep bf16 rows 16-byte aligned, which is what the GEMM asks for and
+  // what lets the attention kernel load eight channels at a time.
+  if (cfg.hidden <= 0 || cfg.hidden % 8 != 0)
+    refuse(st, "hidden must be a positive multiple of 8, got " + std::to_string(cfg.hidden));
+  if (cfg.timestep_dim <= 0 || cfg.timestep_dim % 2 != 0)
+    refuse(st, "timestep_dim must be positive and even, got " + std::to_string(cfg.timestep_dim));
+  if (cfg.head_dim <= 0 || cfg.head_dim % 8 != 0 || cfg.heads * cfg.head_dim != cfg.hidden)
     refuse(st, "heads * head_dim must equal hidden, got " + std::to_string(cfg.heads) + " * " +
                    std::to_string(cfg.head_dim) + " vs " + std::to_string(cfg.hidden));
   if (cfg.kv_heads <= 0 || cfg.heads % cfg.kv_heads != 0)
@@ -86,8 +90,8 @@ void verify_dims(const Safetensors& st, const Config& cfg) {
   if (cfg.ffn <= 0 || cfg.ffn % 8 != 0)
     refuse(st, "ffn must be a positive multiple of 8, got " + std::to_string(cfg.ffn));
   if (cfg.latent_channels <= 0) refuse(st, "latent_channels must be positive");
-  if (cfg.text_dim <= 0 || cfg.text_head_dim <= 0 ||
-      cfg.text_heads * cfg.text_head_dim != cfg.text_dim)
+  if (cfg.text_dim <= 0 || cfg.text_dim % 8 != 0 || cfg.text_head_dim <= 0 ||
+      cfg.text_head_dim % 8 != 0 || cfg.text_heads * cfg.text_head_dim != cfg.text_dim)
     refuse(st, "text_heads * text_head_dim must equal text_dim, got " +
                    std::to_string(cfg.text_heads) + " * " + std::to_string(cfg.text_head_dim) +
                    " vs " + std::to_string(cfg.text_dim));
@@ -106,7 +110,7 @@ void verify_tensors(const Safetensors& st, const Config& cfg) {
   const std::int64_t hidden = cfg.hidden;
   expect_float(st, "first.weight", {hidden, cfg.patch_elems()});
   expect_float(st, "first.bias", {hidden});
-  expect_float(st, "tmlp.0.weight", {hidden, k_timestep_dim});
+  expect_float(st, "tmlp.0.weight", {hidden, cfg.timestep_dim});
   expect_float(st, "tmlp.0.bias", {hidden});
   expect_float(st, "tmlp.2.weight", {hidden, hidden});
   expect_float(st, "tmlp.2.bias", {hidden});
@@ -152,6 +156,7 @@ Config Config::load(const Safetensors& st) {
   cfg.heads = cfg.hidden / cfg.head_dim;
   cfg.kv_heads = int(dim_of(st, block_key(0, "attn.wk.weight"), 2, 0)) / cfg.head_dim;
   cfg.ffn = int(dim_of(st, block_key(0, "mlp.gate.weight"), 2, 0));
+  cfg.timestep_dim = int(dim_of(st, "tmlp.0.weight", 2, 1));
 
   cfg.text_dim = int(dim_of(st, "txtmlp.0.scale", 1, 0));
   cfg.text_layers = int(dim_of(st, "txtfusion.projector.weight", 2, 1));

@@ -261,6 +261,8 @@ h3_apply_warnings(h3_qwenimage)
 
 add_library(h3_krea2 STATIC
   src/models/krea2/config.cpp
+  src/models/krea2/dit.cpp
+  src/models/krea2/kernels/blocks.cu
   src/models/krea2/layout.cpp
   src/models/krea2/weights.cpp
 )
@@ -545,6 +547,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
   h3_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp h3_qwenimage)
+  h3_add_test(l0 krea2_dit tests/l0/krea2_dit.cpp h3_krea2)
   h3_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp h3_qwenimage)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)

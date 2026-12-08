@@ -29,8 +29,13 @@ struct Attn {
   const __nv_bfloat16* k_norm = nullptr;
 };
 
+// The checkpoint keeps the two SwiGLU halves apart; the fused kernel wants them as one plane. They
+// share memory: `gate_up` is what the GEMM reads, and `gate` and `up` are views of its halves,
+// which is what an adapter names and folds into.
 struct Swiglu {
-  nn::Linear gate, up, down;
+  nn::Linear gate_up;
+  nn::Linear gate, up;
+  nn::Linear down;
 };
 
 // One of the 28 image blocks. `mod` is this block's own addition to the timestep projection every

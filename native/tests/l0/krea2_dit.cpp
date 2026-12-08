@@ -1,0 +1,204 @@
+#include "check.h"
+#include "core/check.h"
+#include "core/heap.h"
+#include "core/pinned_uploader.h"
+#include "core/safetensors.h"
+#include "kernels/linear/linear.h"
+#include "models/krea2/dit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace h3;
+using check::require;
+
+// Matches scripts/krea2_parity_fixture.py: a 4x6 latent grid and five real text tokens. The
+// fixture's `nopad.` tensors are the run tela reproduces -- the same prompt with no padding and no
+// key mask, which the fixture itself proves is the same answer as the padded run.
+constexpr int k_grid_h = 4;
+constexpr int k_grid_w = 6;
+
+std::vector<float> read_floats(const Safetensors& st, const std::string& name) {
+  const TensorView& v = st.at(name);
+  std::size_t count = 1;
+  for (std::int64_t d : v.shape) count *= std::size_t(d);
+  std::vector<float> out(count);
+  read_into(st, name, out.data(), count);
+  return out;
+}
+
+std::vector<__nv_bfloat16> narrow(const std::vector<float>& host) {
+  std::vector<__nv_bfloat16> out(host.size());
+  for (std::size_t i = 0; i < host.size(); ++i) out[i] = __float2bfloat16_rn(host[i]);
+  return out;
+}
+
+template <class T>
+T* upload(Heap& heap, const std::vector<T>& host, cudaStream_t stream) {
+  void* dev = heap.alloc(host.size() * sizeof(T), 256);
+  CUDA_CHECK(cudaMemcpyAsync(dev, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+  return static_cast<T*>(dev);
+}
+
+std::vector<__nv_bfloat16> download(const __nv_bfloat16* dev, std::size_t count) {
+  std::vector<__nv_bfloat16> out(count);
+  CUDA_CHECK(cudaMemcpy(out.data(), dev, count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  return out;
+}
+
+struct Err {
+  double rel_l2 = 0.0;
+  double worst = 0.0;
+};
+
+Err compare(const std::vector<__nv_bfloat16>& got, const std::vector<float>& want) {
+  double num = 0.0, den = 0.0, worst = 0.0;
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    const double d = double(__bfloat162float(got[i])) - double(want[i]);
+    num += d * d;
+    den += double(want[i]) * double(want[i]);
+    worst = std::max(worst, std::abs(d));
+  }
+  return {den > 0.0 ? std::sqrt(num / den) : 0.0, worst};
+}
+
+// On this CUDA 13 install the first cuBLASLt handle a process creates can fail to allocate, and a
+// handle made after that reports no algorithm for shapes that otherwise work. One warm-up GEMM
+// settles the library; it is not something the model itself needs.
+void warm_up_cublas() {
+  void *x = nullptr, *w = nullptr, *y = nullptr;
+  CUDA_CHECK(cudaMalloc(&x, 16u * 16 * 2));
+  CUDA_CHECK(cudaMalloc(&w, 16u * 16 * 2));
+  CUDA_CHECK(cudaMalloc(&y, 16u * 16 * 2));
+  CUDA_CHECK(cudaMemset(x, 0, 16u * 16 * 2));
+  CUDA_CHECK(cudaMemset(w, 0, 16u * 16 * 2));
+  linear::bf16::multiply({.codes = x, .rows = 16, .cols = 16}, {.codes = w, .rows = 16, .cols = 16},
+                         static_cast<__nv_bfloat16*>(y), nullptr);
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
+  CUDA_CHECK(cudaFree(x));
+  CUDA_CHECK(cudaFree(w));
+  CUDA_CHECK(cudaFree(y));
+}
+
+void test_forward_matches_reference(const std::filesystem::path& fixture) {
+  warm_up_cublas();
+  const Safetensors st(fixture);
+  const krea2::Config cfg = krea2::Config::load(st);
+  std::printf("  blocks=%d hidden=%d heads=%d/%d x %d ffn=%d latent=%d text=%dx%d\n", cfg.blocks,
+              cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.ffn, cfg.latent_channels,
+              cfg.text_layers, cfg.text_dim);
+
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+
+  Heap heap;
+  PinnedUploader uploader("krea2_dit_test");
+  const lora::Stack stack{};
+  const krea2::Weights w = krea2::load(st, cfg, stack, heap, uploader, stream);
+  uploader.drain();
+
+  // The tapped encoder states arrive as [tokens, layers, dim], which is [tokens * layers, dim] once
+  // flattened -- layer-major within a token, the axis the layerwise blocks attend across.
+  const std::vector<float> tapped_host = read_floats(st, "nopad.input.encoder_hidden_states");
+  const int text_rows =
+      int(tapped_host.size() / (std::size_t(cfg.text_layers) * std::size_t(cfg.text_dim)));
+  require(text_rows * cfg.text_layers * cfg.text_dim == int(tapped_host.size()),
+          "the tapped states divide into tokens");
+
+  const krea2::Layout layout = krea2::Layout::plan(text_rows, {k_grid_h, k_grid_w});
+  std::printf("  text_rows=%d grid=%dx%d joint=%d\n", layout.text_rows, layout.grid.height,
+              layout.grid.width, layout.rows());
+
+  const std::vector<__nv_bfloat16> tapped_bf16 = narrow(tapped_host);
+  __nv_bfloat16* tapped_dev = upload(heap, tapped_bf16, stream);
+
+  const std::size_t text_scratch = krea2::text_scratch_bytes(cfg, w, text_rows);
+  void* text_mem = heap.alloc(text_scratch, 256);
+  nn::Ctx tc = nn::Ctx::over(text_mem, text_scratch, stream);
+  const nn::Tensor<__nv_bfloat16> text =
+      krea2::encode_text(tc, cfg, w, {tapped_dev, text_rows * cfg.text_layers, cfg.text_dim}, text_rows);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<float> want_text = read_floats(st, "nopad.stage.txt_in");
+  const std::vector<__nv_bfloat16> got_text = download(text.data, text.numel());
+  require(want_text.size() == got_text.size(), "the encoded text matches the reference's shape");
+  const Err encoded = compare(got_text, want_text);
+  std::printf("  encode_text   : rel_l2=%.4e worst=%.4e (scratch %.2f MiB)\n", encoded.rel_l2,
+              encoded.worst, double(text_scratch) / double(1u << 20));
+  require(std::isfinite(encoded.rel_l2) && encoded.rel_l2 < 2e-2,
+          "the text tower reproduces the reference (rel_l2 " + std::to_string(encoded.rel_l2) + ")");
+
+  // Packing projects the latents and lays them after the text, so the test starts from the latents
+  // a render has rather than from a pre-packed fixture tap.
+  const std::vector<__nv_bfloat16> latents_bf16 = narrow(read_floats(st, "input.hidden_states"));
+  __nv_bfloat16* latents_dev = upload(heap, latents_bf16, stream);
+  auto* joint_dev = static_cast<__nv_bfloat16*>(
+      heap.alloc(std::size_t(layout.rows()) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16), 256));
+
+  // Packing writes straight into the joint sequence, so it may want no scratch at all; a render
+  // sizes one arena for every stage and never sees a zero.
+  const std::size_t pack_scratch = std::max<std::size_t>(krea2::pack_scratch_bytes(cfg, w, layout), 256);
+  void* pack_mem = heap.alloc(pack_scratch, 256);
+  nn::Ctx pc = nn::Ctx::over(pack_mem, pack_scratch, stream);
+  krea2::pack(pc, cfg, w, layout, {text.data, text_rows, cfg.hidden},
+              {latents_dev, layout.grid.tokens(), cfg.patch_elems()},
+              {joint_dev, layout.rows(), cfg.hidden});
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<float> want_image = read_floats(st, "nopad.stage.img_in");
+  const std::vector<__nv_bfloat16> got_image =
+      download(joint_dev + std::size_t(layout.text_rows) * std::size_t(cfg.hidden), want_image.size());
+  const Err packed = compare(got_image, want_image);
+  std::printf("  pack          : rel_l2=%.4e worst=%.4e\n", packed.rel_l2, packed.worst);
+  require(std::isfinite(packed.rel_l2) && packed.rel_l2 < 2e-2,
+          "the image projection matches the reference (rel_l2 " + std::to_string(packed.rel_l2) + ")");
+
+  const std::vector<float> timestep = read_floats(st, "input.timestep");
+  require(timestep.size() == 1, "one sampled timestep");
+  const std::vector<__nv_bfloat16> time_host = krea2::time_embedding(cfg, timestep[0]);
+  __nv_bfloat16* time_dev = upload(heap, time_host, stream);
+
+  // The rotary table is built here rather than read from the fixture, so a drift in the axis tiling
+  // fails this test too and not only the cpu one.
+  const std::vector<float2> rope_host = krea2::rope_table(cfg, layout);
+  float2* rope_dev = upload(heap, rope_host, stream);
+
+  const std::size_t scratch = krea2::scratch_bytes(cfg, w, layout);
+  void* scratch_dev = heap.alloc(scratch, 256);
+  auto* out_dev = static_cast<__nv_bfloat16*>(heap.alloc(
+      std::size_t(layout.grid.tokens()) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
+
+  nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
+  krea2::forward(c, cfg, w, layout, time_dev, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
+                 {out_dev, layout.grid.tokens(), cfg.patch_elems()});
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<float> want = read_floats(st, "nopad.output.sample");
+  const std::vector<__nv_bfloat16> got =
+      download(out_dev, std::size_t(layout.grid.tokens()) * std::size_t(cfg.patch_elems()));
+  require(want.size() == got.size(), "the output shape matches the reference");
+
+  const Err all = compare(got, want);
+  std::printf("  forward       : rel_l2=%.4e worst=%.4e (scratch %.2f MiB)\n", all.rel_l2, all.worst,
+              double(scratch) / double(1u << 20));
+  // The reference runs in fp32 while this path is bf16 throughout, so the bar is bf16's own
+  // accumulated error over four blocks, not an implementation tolerance.
+  require(std::isfinite(all.rel_l2) && all.rel_l2 < 2e-2,
+          "the velocity matches the fp32 reference (rel_l2 " + std::to_string(all.rel_l2) + ")");
+
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+}
+
+int main() {
+  return check::run("krea2_dit", [] {
+    test_forward_matches_reference(check::data("krea2/parity/krea2_block_fixture.safetensors"));
+  });
+}

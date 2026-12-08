@@ -25,6 +25,13 @@ constexpr std::size_t plane_bytes(std::int64_t rows, std::int64_t cols) {
   return align_up(std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16));
 }
 
+// Two projections a checkpoint stores apart but the fused SwiGLU kernel wants as one plane.
+struct Stacked {
+  nn::Linear both;    // the whole [2 * rows, cols] plane, which is what the GEMM reads
+  nn::Linear first;   // rows [0, rows), addressable on its own because an adapter names it
+  nn::Linear second;  // rows [rows, 2 * rows)
+};
+
 // Carves a checkpoint's tensors one heap allocation at a time and collects them into a single
 // upload batch. Two readers do real work on the way: `rope_paired` reorders a projection's rows
 // into the half-split the flash kernel rotates, and `zero_centered` folds in the `+1` that a
@@ -42,10 +49,14 @@ struct Staging {
   nn::Linear linear(const std::string& name, std::int64_t rows, std::int64_t cols);
   nn::Linear rope_linear(const std::string& name, std::int64_t rows, std::int64_t cols, int head_dim);
   const __nv_bfloat16* vector(const std::string& name, std::int64_t elems);
+  // A table the checkpoint stores as a plane but the kernels index flat, such as a modulation
+  // table of one row per scale, shift and gate.
+  const __nv_bfloat16* table(const std::string& name, std::int64_t rows, std::int64_t cols);
   const __nv_bfloat16* rope_paired(const std::string& name, std::int64_t rows, std::int64_t cols,
                                    int head_dim);
   const __nv_bfloat16* zero_centered(const std::string& name, std::int64_t elems);
   const __nv_bfloat16* zero_centered_paired(const std::string& name, std::int64_t head_dim);
+  Stacked stacked(const std::string& first, const std::string& second, std::int64_t rows, std::int64_t cols);
 
  private:
   std::vector<__nv_bfloat16> fold_zero_centered(const std::string& name, std::int64_t elems);

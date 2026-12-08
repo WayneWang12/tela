@@ -41,8 +41,33 @@ nn::Linear Staging::rope_linear(const std::string& name, std::int64_t rows, std:
   return out;
 }
 
+// One allocation, two uploads into it. The halves have to be the same shape, which is the whole
+// reason the fused kernel can read them as a single plane.
+Stacked Staging::stacked(const std::string& first, const std::string& second, std::int64_t rows,
+                         std::int64_t cols) {
+  const TensorView& a = bf16_only(st, first, expect_float(st, first, {rows, cols}));
+  const TensorView& b = bf16_only(st, second, expect_float(st, second, {rows, cols}));
+  auto* base = static_cast<std::byte*>(heap.alloc(a.bytes + b.bytes, k_align_bytes));
+  batch.push_back({base, st.slice(a)});
+  batch.push_back({base + a.bytes, st.slice(b)});
+
+  auto view = [&](void* at, std::int64_t r) {
+    nn::Linear out{};
+    out.w.codes = at;
+    out.w.rows = int(r);
+    out.w.cols = int(cols);
+    out.format = linear::Format::bf16;
+    return out;
+  };
+  return {view(base, 2 * rows), view(base, rows), view(base + a.bytes, rows)};
+}
+
 const __nv_bfloat16* Staging::vector(const std::string& name, std::int64_t elems) {
   return static_cast<const __nv_bfloat16*>(carve(name, {elems}));
+}
+
+const __nv_bfloat16* Staging::table(const std::string& name, std::int64_t rows, std::int64_t cols) {
+  return static_cast<const __nv_bfloat16*>(carve(name, {rows, cols}));
 }
 
 const __nv_bfloat16* Staging::adopt(std::vector<__nv_bfloat16>&& host) {

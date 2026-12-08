@@ -1,0 +1,336 @@
+#include "models/krea2/dit.h"
+
+#include "core/check.h"
+#include "kernels/flash/flash.h"
+#include "kernels/norm/norm.h"
+#include "models/krea2/kernels/blocks.h"
+#include "nn/mlp.h"
+
+#include <cstdint>
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace h3::krea2 {
+namespace {
+
+// Where each part sits inside one block's `[6, hidden]` modulation. The reference unbinds them in
+// this order, and the two triples are used on either side of the attention.
+enum Part : int {
+  pre_scale = 0,
+  pre_shift = 1,
+  pre_gate = 2,
+  post_scale = 3,
+  post_shift = 4,
+  post_gate = 5,
+};
+
+// The final layer's own two, which modulate from the timestep embedding rather than its projection.
+enum Final : int { final_scale = 0, final_shift = 1 };
+
+const float* part(const float* parts, int which, int hidden) {
+  return parts + std::size_t(which) * std::size_t(hidden);
+}
+
+// One projection with a bias, which only the embeddings, the two text projections and the output
+// head have. `nn::Linear` has no bias of its own, so the add is its own pass.
+nn::Tensor<__nv_bfloat16> biased(nn::Ctx& c, const Biased& lin, nn::Tensor<const __nv_bfloat16> x) {
+  auto y = c.alloc<__nv_bfloat16>(x.rows, lin.w.out_features());
+  lin.w.forward(c, x, y);
+  if (!c.is_measuring()) bias::add(y.data, lin.bias, y.rows, y.cols, c.stream);
+  return y;
+}
+
+// `temb` drives the final layer; every block's six parts are widened once, up front, from the
+// shared projection plus that block's own table.
+//
+// All of them at once rather than one per block on the way past: a block's `postgate` scales a
+// residual the *next* block's first norm folds in, so a single reused plane would hand that norm
+// the wrong block's gate. Six floats per block per channel is a few megabytes at production width.
+struct Mod {
+  nn::Tensor<__nv_bfloat16> temb{};  // [1, hidden]
+  nn::Tensor<float> blocks{};        // [blocks * 6, hidden]
+  nn::Tensor<float> final_parts{};   // [2, hidden]
+
+  const float* of(int index, int hidden) const {
+    return blocks.data + std::size_t(index) * std::size_t(k_mod_parts) * std::size_t(hidden);
+  }
+};
+
+Mod make_mod(nn::Ctx& c, const Config& cfg, const Weights& w, const __nv_bfloat16* time_emb) {
+  Mod mod{};
+  auto first = biased(c, w.time_1, {time_emb, 1, cfg.timestep_dim});
+  if (!c.is_measuring()) norm::gelu_tanh(first.data, first.numel(), c.stream);
+  mod.temb = biased(c, w.time_2, first);
+
+  // The projection takes GELU(temb) while the final layer takes `temb` itself, so the activation
+  // lands on a copy rather than in place.
+  auto activated = c.alloc<__nv_bfloat16>(1, cfg.hidden);
+  if (!c.is_measuring()) {
+    CUDA_CHECK(cudaMemcpyAsync(activated.data, mod.temb.data, activated.bytes(), cudaMemcpyDeviceToDevice,
+                               c.stream));
+    norm::gelu_tanh(activated.data, activated.numel(), c.stream);
+  }
+  auto projected = biased(c, w.time_mod, activated);
+
+  mod.blocks = c.alloc<float>(cfg.blocks * k_mod_parts, cfg.hidden);
+  mod.final_parts = c.alloc<float>(k_final_mod_parts, cfg.hidden);
+  if (!c.is_measuring()) {
+    for (int index = 0; index < cfg.blocks; ++index)
+      modulation::widen_block(projected.data, w.blocks[std::size_t(index)].mod, cfg.hidden,
+                              mod.blocks.data + std::size_t(index) * std::size_t(cfg.mod_rows()),
+                              c.stream);
+    modulation::widen_final(mod.temb.data, w.last_mod, cfg.hidden, mod.final_parts.data, c.stream);
+  }
+  return mod;
+}
+
+// q, k and v share one buffer: the flash kernel addresses all three with a single row stride, and
+// grouped-query attention makes k and v narrower than q, so they cannot be three tight planes. Each
+// projection writes straight into its own column window, which is what `ldy` is for. Going through
+// the GEMM directly also means these three take no LoRA branch, which is why this family folds its
+// adapters instead (see `options.h`).
+void project_into(nn::Ctx& c, const nn::Linear& lin, nn::Tensor<const __nv_bfloat16> x,
+                  __nv_bfloat16* dst, int ldy) {
+  nn::dense_gemm(c, {.w = lin.w.codes,
+                     .x = x.data,
+                     .y = dst,
+                     .m = x.rows,
+                     .n = lin.out_features(),
+                     .k = lin.in_features(),
+                     .ab_type = CUDA_R_16BF,
+                     .cd_type = CUDA_R_16BF,
+                     .compute = CUBLAS_COMPUTE_32F,
+                     .ldx = x.cols,
+                     .ldy = ldy,
+                     .ldw = lin.in_features()});
+}
+
+// Grouped-query attention with the sigmoid output gate. `rope` is null in the text tower, which
+// takes no rotary embedding, and `segments` is null everywhere except the layerwise stage.
+nn::Tensor<__nv_bfloat16> attend(nn::Ctx& c, const Attn& a, int q_heads, int kv_heads, int head_dim,
+                                 int width, float eps, nn::Tensor<const __nv_bfloat16> x,
+                                 const float2* rope, const std::int32_t* segments, int segment_count) {
+  const int rows = x.rows;
+  const int stride = (q_heads + 2 * kv_heads) * head_dim;
+  auto qkv = c.alloc<__nv_bfloat16>(rows, stride);
+  project_into(c, a.wq, x, qkv.data, stride);
+  project_into(c, a.wk, x, qkv.data + std::size_t(q_heads) * std::size_t(head_dim), stride);
+  project_into(c, a.wv, x, qkv.data + std::size_t(q_heads + kv_heads) * std::size_t(head_dim), stride);
+  auto gate = a.gate(c, x);
+
+  auto attended = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
+  if (!c.is_measuring()) {
+    flash::Args args{};
+    args.q = qkv.data;
+    args.k = qkv.data + std::size_t(q_heads) * std::size_t(head_dim);
+    args.v = qkv.data + std::size_t(q_heads + kv_heads) * std::size_t(head_dim);
+    args.row_stride = stride;
+    args.head_stride = head_dim;
+    args.rows = rows;
+    args.q_heads = q_heads;
+    args.kv_heads = kv_heads;
+    args.head_dim = head_dim;
+    args.out = attended.data;
+    args.qk_norm(a.q_norm, a.k_norm, eps);
+    args.full();
+    if (rope != nullptr) {
+      args.rope = rope;
+      args.rope_pairs = head_dim / 2;
+    }
+    if (segments != nullptr) args.with_segments(segments, segment_count);
+    flash::attend(args, c.stream);
+    attn::gate_sigmoid(attended.data, gate.data, attended.numel(), c.stream);
+  }
+
+  auto projected = c.alloc<__nv_bfloat16>(rows, width);
+  a.wo.forward(c, attended, projected);
+  return projected;
+}
+
+// A text-fusion block: pre-norm, attention, pre-norm, feed-forward, both residual, no modulation.
+void run_text_block(nn::Ctx& c, const Config& cfg, const TextBlock& b, nn::Tensor<__nv_bfloat16> h,
+                    const std::int32_t* segments, int segment_count) {
+  nn::Ctx::Scope scope(&c, c.scratch.offset);
+  const nn::RmsNorm<__nv_bfloat16> pre{b.prenorm, cfg.eps};
+  auto attended = attend(c, b.attn, cfg.text_heads, cfg.text_kv_heads, cfg.text_head_dim, cfg.text_dim,
+                         cfg.eps, pre(c, h), nullptr, segments, segment_count);
+  if (!c.is_measuring()) nn::add_inplace(c, h, attended);
+
+  const nn::RmsNorm<__nv_bfloat16> post{b.postnorm, cfg.eps};
+  const nn::Mlp mlp{b.mlp.gate_up, b.mlp.down, nn::Activation::swiglu};
+  mlp.add_to(c, post, h);
+}
+
+void run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout, const Mod& mod,
+                nn::Tensor<__nv_bfloat16> h, const float2* rope, nn::Tensor<__nv_bfloat16> out) {
+  const int hidden = cfg.hidden, rows = h.rows;
+
+  // The first block has no residual to fold in; every later norm folds in the previous block's.
+  // `carried` outlives each block's scope so the feed-forward can write straight into it.
+  auto carried = c.alloc<__nv_bfloat16>(rows, hidden);
+  const __nv_bfloat16* res_y = nullptr;
+  const float* res_gate = nullptr;
+
+  for (int index = 0; index < cfg.blocks; ++index) {
+    const Block& b = w.blocks[std::size_t(index)];
+    const float* parts = mod.of(index, hidden);
+    nn::Ctx::Scope block_scope(&c, c.scratch.offset);
+
+    auto normed = c.alloc<__nv_bfloat16>(rows, hidden);
+    if (!c.is_measuring())
+      norm::ada_norm_slice(h.data, res_y, res_gate, b.prenorm, cfg.eps, part(parts, pre_shift, hidden),
+                           part(parts, pre_scale, hidden), 0, nullptr, 0, 0, rows, hidden, false,
+                           normed.data, c.stream);
+
+    auto projected = attend(c, b.attn, cfg.heads, cfg.kv_heads, cfg.head_dim, hidden, cfg.eps, normed,
+                            rope, nullptr, 0);
+
+    auto mlp_in = c.alloc<__nv_bfloat16>(rows, hidden);
+    if (!c.is_measuring())
+      norm::ada_norm_slice(h.data, projected.data, part(parts, pre_gate, hidden), b.postnorm, cfg.eps,
+                           part(parts, post_shift, hidden), part(parts, post_scale, hidden), 0, nullptr,
+                           0, 0, rows, hidden, false, mlp_in.data, c.stream);
+
+    const nn::Mlp mlp{b.mlp.gate_up, b.mlp.down, nn::Activation::swiglu};
+    mlp.forward(c, mlp_in, carried);
+
+    res_y = carried.data;
+    res_gate = part(parts, post_gate, hidden);
+  }
+
+  // The last block's feed-forward is still outstanding; this pass folds it in, modulates from the
+  // timestep embedding, and keeps only the image rows -- `h` and the residual are indexed globally
+  // while the output is local, so the text rows fall away here.
+  const int image_rows = layout.grid.tokens();
+  auto tail = c.alloc<__nv_bfloat16>(image_rows, hidden);
+  if (!c.is_measuring())
+    norm::ada_norm_slice(h.data, res_y, res_gate, w.last_norm, cfg.eps,
+                         part(mod.final_parts.data, final_shift, hidden),
+                         part(mod.final_parts.data, final_scale, hidden), 0, nullptr, 0, layout.text_rows,
+                         image_rows, hidden, false, tail.data, c.stream);
+  w.last.w.forward(c, tail, out);
+  if (!c.is_measuring()) bias::add(out.data, w.last.bias, out.rows, out.cols, c.stream);
+}
+
+}
+
+std::vector<__nv_bfloat16> time_embedding(const Config& cfg, float timestep) {
+  constexpr double k_time_factor = 1000.0;
+  constexpr double k_max_period = 10000.0;
+  const int half = cfg.timestep_dim / 2;
+
+  std::vector<__nv_bfloat16> out(static_cast<std::size_t>(cfg.timestep_dim));
+  const double scaled = k_time_factor * double(timestep);
+  for (int i = 0; i < half; ++i) {
+    const double angle = scaled * std::exp(-std::log(k_max_period) * double(i) / double(half));
+    out[std::size_t(i)] = __float2bfloat16_rn(float(std::cos(angle)));
+    out[std::size_t(half + i)] = __float2bfloat16_rn(float(std::sin(angle)));
+  }
+  return out;
+}
+
+nn::Tensor<__nv_bfloat16> encode_text(nn::Ctx& c, const Config& cfg, const Weights& w,
+                                      nn::Tensor<const __nv_bfloat16> tapped, int text_rows) {
+  const int layers = cfg.text_layers;
+  if (tapped.rows != text_rows * layers || tapped.cols != cfg.text_dim)
+    throw std::runtime_error("krea2::encode_text: tapped is " + std::to_string(tapped.rows) + "x" +
+                             std::to_string(tapped.cols) + ", wanted " +
+                             std::to_string(text_rows * layers) + "x" + std::to_string(cfg.text_dim));
+
+  // The layerwise stage attends across a token's own tapped layers and nothing else, which is one
+  // attention segment per token.
+  auto segments = c.alloc<std::int32_t>(1, text_rows + 1);
+  auto stacked = c.alloc<__nv_bfloat16>(tapped.rows, cfg.text_dim);
+  if (!c.is_measuring()) {
+    text::layer_segments(text_rows, layers, segments.data, c.stream);
+    CUDA_CHECK(cudaMemcpyAsync(stacked.data, tapped.data, stacked.bytes(), cudaMemcpyDeviceToDevice,
+                               c.stream));
+  }
+  for (const TextBlock& b : w.layerwise) run_text_block(c, cfg, b, stacked, segments.data, text_rows);
+
+  auto fused = c.alloc<__nv_bfloat16>(text_rows, cfg.text_dim);
+  if (!c.is_measuring())
+    text::project_layers(stacked.data, static_cast<const __nv_bfloat16*>(w.projector.w.codes), text_rows,
+                         layers, cfg.text_dim, fused.data, c.stream);
+  for (const TextBlock& b : w.refiner) run_text_block(c, cfg, b, fused, nullptr, 0);
+
+  // `txt_in`: the zero-centered norm the load already folded `+1` into, then two projections with
+  // the tanh-approximate GELU between them.
+  auto normed = c.alloc<__nv_bfloat16>(text_rows, cfg.text_dim);
+  if (!c.is_measuring())
+    norm::rms_norm(fused.data, w.txt_norm, text_rows, cfg.text_dim, cfg.eps, normed.data, c.stream);
+  auto wide = biased(c, w.txt_1, normed);
+  if (!c.is_measuring()) norm::gelu_tanh(wide.data, wide.numel(), c.stream);
+  return biased(c, w.txt_2, wide);
+}
+
+void pack(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
+          nn::Tensor<const __nv_bfloat16> text, nn::Tensor<const __nv_bfloat16> latents,
+          nn::Tensor<__nv_bfloat16> joint) {
+  if (text.rows != layout.text_rows || text.cols != cfg.hidden)
+    throw std::runtime_error("krea2::pack: the text is " + std::to_string(text.rows) + "x" +
+                             std::to_string(text.cols) + ", wanted " + std::to_string(layout.text_rows) +
+                             "x" + std::to_string(cfg.hidden));
+  if (latents.rows != layout.grid.tokens() || latents.cols != cfg.patch_elems())
+    throw std::runtime_error("krea2::pack: the latents are " + std::to_string(latents.rows) + "x" +
+                             std::to_string(latents.cols) + ", wanted " +
+                             std::to_string(layout.grid.tokens()) + "x" +
+                             std::to_string(cfg.patch_elems()));
+  if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
+    throw std::runtime_error("krea2::pack: the joint is " + std::to_string(joint.rows) + "x" +
+                             std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
+                             "x" + std::to_string(cfg.hidden));
+
+  nn::Tensor<__nv_bfloat16> image{joint.data + std::size_t(layout.text_rows) * std::size_t(cfg.hidden),
+                                  latents.rows, cfg.hidden};
+  w.first.w.forward(c, latents, image);
+  if (!c.is_measuring()) {
+    bias::add(image.data, w.first.bias, image.rows, image.cols, c.stream);
+    CUDA_CHECK(cudaMemcpyAsync(joint.data, text.data, text.bytes(), cudaMemcpyDeviceToDevice, c.stream));
+  }
+}
+
+void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
+             const __nv_bfloat16* time_emb, nn::Tensor<const __nv_bfloat16> joint, const float2* rope,
+             nn::Tensor<__nv_bfloat16> out) {
+  if (joint.rows != layout.rows() || joint.cols != cfg.hidden)
+    throw std::runtime_error("krea2::forward: joint is " + std::to_string(joint.rows) + "x" +
+                             std::to_string(joint.cols) + ", wanted " + std::to_string(layout.rows()) +
+                             "x" + std::to_string(cfg.hidden));
+  if (int(w.blocks.size()) != cfg.blocks)
+    throw std::runtime_error("krea2::forward: the weights hold " + std::to_string(w.blocks.size()) +
+                             " blocks but the config says " + std::to_string(cfg.blocks));
+
+  const Mod mod = make_mod(c, cfg, w, time_emb);
+
+  // The residual chain writes through `h`, so it starts as a copy the caller still owns.
+  auto h = c.alloc<__nv_bfloat16>(joint.rows, cfg.hidden);
+  if (!c.is_measuring())
+    CUDA_CHECK(cudaMemcpyAsync(h.data, joint.data, h.bytes(), cudaMemcpyDeviceToDevice, c.stream));
+
+  run_blocks(c, cfg, w, layout, mod, h, rope, out);
+}
+
+std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
+  nn::Ctx c = nn::Ctx::measure();
+  pack(c, cfg, w, layout, {nullptr, layout.text_rows, cfg.hidden},
+       {nullptr, layout.grid.tokens(), cfg.patch_elems()}, {nullptr, layout.rows(), cfg.hidden});
+  return c.total_bytes();
+}
+
+std::size_t text_scratch_bytes(const Config& cfg, const Weights& w, int text_rows) {
+  nn::Ctx c = nn::Ctx::measure();
+  (void)encode_text(c, cfg, w, {nullptr, text_rows * cfg.text_layers, cfg.text_dim}, text_rows);
+  return c.total_bytes();
+}
+
+std::size_t scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
+  nn::Ctx c = nn::Ctx::measure();
+  auto out = c.alloc<__nv_bfloat16>(layout.grid.tokens(), cfg.patch_elems());
+  forward(c, cfg, w, layout, nullptr, {nullptr, layout.rows(), cfg.hidden}, nullptr, out);
+  return c.total_bytes();
+}
+
+}

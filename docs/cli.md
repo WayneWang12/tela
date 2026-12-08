@@ -483,7 +483,7 @@ tela render \
 
 `tela` picks a family by probing the checkpoint, so pointing `--checkpoint` at a Qwen-Image 2.1
 transformer switches the whole pipeline over. The family is text-to-image and reference-image
-editing; it has no video, audio, LoRA, or RefMod path.
+editing; it has no video, audio, or RefMod path.
 
 ```bash
 # Weights, under any model root (--models <dir> or $TELA_MODELS)
@@ -538,9 +538,91 @@ tela render --checkpoint qwen_image_2.1_bf16.safetensors \
   releases it the moment the prompt is encoded, so the peak is the larger of the two plus the
   autoencoder and the render's own working set. `tela render` logs which of the two it chose.
 
-Refused rather than silently ignored: `--lora`, `--frames` above 1, `--audio`, `--guide`/`--ref`
+- **Adapters.** `--lora <path>[:<weight>]` is repeatable and folds into the resident weights before
+  the first step, so it costs nothing per step. The shipped adapters are named against the diffusers
+  module names and need no conversion. One thing to know if you write your own: this checkpoint
+  fuses the two SwiGLU inputs into a single `img_mlp.gate_up` plane, while every adapter names them
+  separately as `img_mlp.gate_layer` and `img_mlp.proj` -- tela binds the halves, so both spellings
+  land where they belong. A tensor naming no linear of the model is refused outright rather than
+  dropped, so a misnamed adapter fails loudly instead of rendering as if it had applied.
+
+Refused rather than silently ignored: `--frames` above 1, `--audio`, `--guide`/`--ref`
 with a video, `--first-frame/--last-frame`, and `--request`. The family has no RefMod, storyboard,
 inpainting, or `--image-vae` path -- its autoencoder is already 2D.
+
+---
+
+## Krea 2
+
+Another checkpoint the probe recognises. Krea 2 is stills only -- text-to-image, reference-image
+editing, and localized inpainting -- over a single-stream DiT and a 4B Qwen3-VL read at twelve of
+its layers rather than at the last one.
+
+```bash
+# Weights, under any model root (--models <dir> or $TELA_MODELS)
+#   diffusion_models/krea2_turbo_bf16.safetensors         24.5 GB  distilled transformer (default)
+#   diffusion_models/krea2_raw_bf16.safetensors           24.5 GB  the undistilled base
+#   text_encoders/qwen3vl_4b_bf16.safetensors              8.3 GB  Qwen3-VL 4B, 12-layer tap
+#   vae/qwen_image_vae.safetensors                         0.2 GB  Wan 2.1's autoencoder (8x)
+
+# 1. Text to image at the turbo checkpoint's own defaults (1 MP, 8 steps, no guidance)
+tela render --checkpoint krea2_turbo_bf16.safetensors --prompt "..." -o /tmp/still.png
+
+# 2. Reference-image edit, with an adapter. `--lora` is repeatable and folds before the first step.
+tela render --checkpoint krea2_turbo_bf16.safetensors \
+  --ref subject.png --lora <adapter>.safetensors:1.0 --ref-kv-cache on \
+  --prompt "..." -o /tmp/edit.png
+
+# 3. Repaint part of a picture and leave the rest alone
+tela render --checkpoint krea2_turbo_bf16.safetensors \
+  --canvas base.png --mask region.png --denoise 0.8 \
+  --prompt "..." -o /tmp/repainted.png
+
+# 4. The undistilled base checkpoint, which warps the sigma ramp differently
+tela render --checkpoint krea2_raw_bf16.safetensors --distilled off \
+  --steps 28 --cfg 4.0 --prompt "..." -o /tmp/still.png
+```
+
+**Family options:**
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--distilled <on\|off>` | `on` | Which sigma ramp. The distilled checkpoint fixes its shift; the base one reads it off the token count. Nothing in the checkpoint says which it is, so it has to be told. |
+| `--knots <s0,s1,...>` | — | An explicit sigma ladder, when the checkpoint ships one. Overrides `--distilled` entirely: the numbers come out of the distillation, not out of a formula. |
+| `--ref-megapixels <N>` | `1.0` | The area a reference is encoded at. The edit adapters were trained with references capped here, so this reproduces them -- but a reference only lines up with the target spatially when their latent grids agree, so raising it is sometimes the point. |
+| `--ref-kv-cache <on\|off>` | `off` | How the references reach the blocks. Off, they ride in the sequence and see the prompt, the noisy image, and each other. On, they are encoded once into keys and values and see only each other. |
+| `--canvas <path>` | — | The picture to repaint into. Required by `--mask`. |
+| `--mask <path>` | — | Where to repaint: white repaints, black keeps. Required to be paired with `--canvas`. |
+| `--denoise <0..1>` | `1.0` | How much of the schedule to run, ComfyUI's rule: `int(steps / denoise)` steps, of which the last `steps` are taken. |
+| `--vae <file>` | `qwen_image_vae.safetensors` | The autoencoder. |
+
+**How the request maps onto the model:**
+
+- **`--ref-kv-cache` is not a speed knob to be set by taste -- an adapter wants the mode it was
+  trained under.** ai-toolkit's `kv_cache` option trains an adapter expecting references that attend
+  only to each other, and running such an adapter on the joint path is simply the wrong computation:
+  it renders, and the picture comes out speckled. The reference implementation defaults the mode
+  off, so this does too. It does also happen to be faster, since one pass replaces one per step.
+- **Masks are reduced to the latent grid by area, not by peak.** A mask is mostly used with a
+  feathered edge, and taking the maximum over each autoencoder cell would square that edge off into
+  the blocky thing feathering exists to avoid. (H3's own inpainting keeps the peak reduction, which
+  is what its hard masks want.)
+- **`--denoise` follows ComfyUI's arithmetic exactly**, truncation and all, so a sigma ladder lifted
+  from a workflow lands on the same rungs.
+- **Seeds are not ComfyUI's.** The same number gives a different picture. With references,
+  `--deterministic` reproduces a render bit for bit.
+- **VRAM.** The transformer and the text encoder are 33 GB together, so a 24 GB card cannot hold
+  both. When they do not both fit, `tela` opens the text encoder per render and releases it the
+  moment the prompt is encoded, so the peak is the larger of the two plus the autoencoder and the
+  render's own working set.
+
+Refused rather than silently ignored: `--frames` above 1, `--audio`, `--first-frame/--last-frame`,
+`--refmod`, `--image-vae`, `--mask` without `--canvas`, and `--guide` (which wants a video). Its
+autoencoder is already 2D, so there is no `--image-vae` path to want.
+
+`--shots` is worth one warning. A storyboard of more than one shot chains by pinning the previous
+shot's last frame as the next one's first, which this family does not read -- so it fails, but the
+message names `--first-frame`, a flag you never passed.
 
 ---
 

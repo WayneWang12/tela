@@ -45,6 +45,15 @@ void fill_ref_cache(nn::Ctx& c, const Config& cfg, const Weights& w, const Layou
                     const __nv_bfloat16* zero_emb, nn::Tensor<const __nv_bfloat16> refs,
                     const float2* rope, kv::Cache& cache);
 
+// The weight a reference's keys carry over everything else the image attends to, as the attention
+// kernel takes it: one natural-log value per key, and the row range it acts on -- the image's own
+// rows, since a weight every row saw equally would renormalize away. Default-constructed means the
+// references count for exactly what they were trained to.
+struct Boost {
+  const float* key_bias = nullptr;
+  int row0 = 0, row1 = 0;
+};
+
 // Predicts the flow-matching velocity for the image tokens. `joint` is `[text, image]` already
 // projected to the transformer's width; `out` takes the image rows only.
 //
@@ -55,7 +64,7 @@ void fill_ref_cache(nn::Ctx& c, const Config& cfg, const Weights& w, const Layou
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
              const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
              nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const kv::Cache& refs,
-             nn::Tensor<__nv_bfloat16> out);
+             const Boost& boost, nn::Tensor<__nv_bfloat16> out);
 
 std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout);
 std::size_t text_scratch_bytes(const Config& cfg, const Weights& w, int text_rows);

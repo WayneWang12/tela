@@ -145,7 +145,7 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
 
   nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
   krea2::forward(c, cfg, w, layout, time_dev, zero_dev, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
-                 {}, {out_dev, image_rows, cfg.patch_elems()});
+                 {}, krea2::Boost{}, {out_dev, image_rows, cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   const std::vector<float> want = read_floats(st, "ref.output.sample");
@@ -158,6 +158,44 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
               double(scratch) / double(1u << 20));
   require(std::isfinite(all.rel_l2) && all.rel_l2 < 2e-2,
           "the edit velocity matches the fp32 reference (rel_l2 " + std::to_string(all.rel_l2) + ")");
+
+  // Weighted references: the subject's keys counting for 2.5x what the image reads off everything
+  // else and the scene's for 0.4x, which is the node's own default for putting a subject into a
+  // scene. The weights come from the family's one account of them rather than from a copy here, so
+  // a mistake in how the two options map onto the reference spans fails in this test too.
+  {
+    const std::vector<float> weights = layout.boost_weights(2.5f, 0.4f, false);
+    require(weights.size() == std::size_t(layout.rows()), "one weight per key of the joint sequence");
+    float* weights_dev = upload(heap, weights, stream);
+
+    auto* boosted_dev = static_cast<__nv_bfloat16*>(heap.alloc(
+        std::size_t(image_rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
+    nn::Ctx bc = nn::Ctx::over(scratch_dev, scratch, stream);
+    krea2::forward(bc, cfg, w, layout, time_dev, zero_dev, {joint_dev, layout.rows(), cfg.hidden},
+                   rope_dev, {}, {weights_dev, text_rows, layout.split()},
+                   {boosted_dev, image_rows, cfg.patch_elems()});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const std::vector<float> want_boost = read_floats(st, "boosted.output.sample");
+    const std::vector<__nv_bfloat16> got_boost =
+        download(boosted_dev, std::size_t(image_rows) * std::size_t(cfg.patch_elems()));
+    const Err be = compare(got_boost, want_boost);
+    std::printf("  refs weighted : rel_l2=%.4e worst=%.4e\n", be.rel_l2, be.worst);
+    require(std::isfinite(be.rel_l2) && be.rel_l2 < 2e-2,
+            "the weighted edit velocity matches the fp32 reference (rel_l2 " + std::to_string(be.rel_l2) + ")");
+
+    // And it has to have changed the picture: a weight that reached nothing would match the
+    // unweighted reference too, since the two differ only through the attention.
+    // Measured against how well it agrees with its own reference rather than against a number
+    // picked by hand: the move has to be several times the error the comparison above tolerates, or
+    // it is not distinguishable from that error.
+    const Err against_plain = compare(got_boost, want);
+    std::printf("  vs unweighted : rel_l2=%.4e (%.1fx the match error)\n", against_plain.rel_l2,
+                against_plain.rel_l2 / be.rel_l2);
+    require(against_plain.rel_l2 > 4.0 * be.rel_l2,
+            "weighting the references moved the velocity clear of the unweighted run (" +
+                std::to_string(against_plain.rel_l2) + " vs " + std::to_string(be.rel_l2) + ")");
+  }
 
   // The cached mode: the references are encoded once into keys and values, and the sampling pass
   // carries only text and target. The cache itself is what the comparison rests on -- isolating
@@ -206,7 +244,7 @@ void test_reference_span(const Safetensors& st, const krea2::Config& cfg, const 
       std::size_t(image_rows) * std::size_t(cfg.patch_elems()) * sizeof(__nv_bfloat16), 256));
   nn::Ctx cc = nn::Ctx::over(cached_mem, cached_scratch, stream);
   krea2::forward(cc, cfg, w, layout, time_dev, nullptr, {step_joint, layout.split(), cfg.hidden},
-                 rope_dev, cache, {cached_out, image_rows, cfg.patch_elems()});
+                 rope_dev, cache, krea2::Boost{}, {cached_out, image_rows, cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   const Err through = compare(download(cached_out, got.size()), read_floats(st, "cached.output.sample"));
@@ -313,7 +351,7 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
 
   nn::Ctx c = nn::Ctx::over(scratch_dev, scratch, stream);
   krea2::forward(c, cfg, w, layout, time_dev, nullptr, {joint_dev, layout.rows(), cfg.hidden}, rope_dev,
-                 {}, {out_dev, layout.grid.tokens(), cfg.patch_elems()});
+                 {}, krea2::Boost{}, {out_dev, layout.grid.tokens(), cfg.patch_elems()});
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   const std::vector<float> want = read_floats(st, "nopad.output.sample");

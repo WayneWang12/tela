@@ -2,6 +2,7 @@
 
 #include "models/common/rope.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -86,4 +87,17 @@ std::vector<float2> rope_table(const Config& cfg, const Layout& layout) {
   return out;
 }
 
+
+std::vector<float> Layout::boost_weights(float subject, float scene, bool cached) const {
+  if (refs.empty() || (subject == 1.0f && scene == 1.0f)) return {};
+  std::vector<float> weights(std::size_t(cached ? ref_rows() + split() : rows()), 0.f);
+  std::size_t at = cached ? 0 : std::size_t(split());
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    const float w = (i + 1 == refs.size()) ? subject : scene;
+    const int tokens = refs[i].tokens();
+    std::fill_n(weights.begin() + std::ptrdiff_t(at), tokens, std::log(std::max(w, 1e-4f)));
+    at += std::size_t(tokens);
+  }
+  return weights;
+}
 }

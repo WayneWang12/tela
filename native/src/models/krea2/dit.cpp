@@ -132,13 +132,17 @@ void project_into(nn::Ctx& c, const nn::Linear& lin, nn::Tensor<const __nv_bfloa
 
 // Grouped-query attention with the sigmoid output gate. `rope` is null in the text tower, which
 // takes no rotary embedding, and `segments` is null everywhere except the layerwise stage.
-// Where a block's keys and values come from, or go to. The pass that encodes the reference
-// pictures writes its own into `out`; a sampling step reads those back as extra attention keys
-// through `in`. Never both, and neither when a render carries no references.
+// How the reference pictures reach a block's attention: as cached keys, as keys being written, and
+// at what weight. The pass that encodes the references writes its own into `out`; a sampling step
+// reads those back as extra attention keys through `in`. Never both, and neither when a render
+// carries no references. `bias` weights whichever keys are the references -- cached or in the
+// sequence -- for the image's own rows alone, and is null unless a weight was asked for.
 struct Slot {
   const __nv_bfloat16* in = nullptr;
   int in_rows = 0;
   __nv_bfloat16* out = nullptr;
+  const float* bias = nullptr;
+  int bias_row0 = 0, bias_row1 = 0;
 };
 
 nn::Tensor<__nv_bfloat16> attend(nn::Ctx& c, const Attn& a, int q_heads, int kv_heads, int head_dim,
@@ -175,6 +179,7 @@ nn::Tensor<__nv_bfloat16> attend(nn::Ctx& c, const Attn& a, int q_heads, int kv_
     if (segments != nullptr) args.with_segments(segments, segment_count);
     if (slot.in != nullptr) args.prefix_kv(slot.in, slot.in_rows);
     if (slot.out != nullptr) args.write_kv(slot.out);
+    if (slot.bias != nullptr) args.logit_bias(slot.bias, slot.bias_row0, slot.bias_row1);
     flash::attend(args, c.stream);
     attn::gate_sigmoid(attended.data, gate.data, attended.numel(), c.stream);
   }
@@ -213,7 +218,7 @@ struct Carried {
 
 Carried run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Mod& mod,
                    nn::Tensor<__nv_bfloat16> h, const float2* rope, const norm::Range* ranges_dev,
-                   int span_count, const kv::Cache& refs, RefKv side) {
+                   int span_count, const kv::Cache& refs, RefKv side, const Boost& boost) {
   const int hidden = cfg.hidden, rows = h.rows;
   const int span_stride = cfg.mod_rows();
 
@@ -240,6 +245,9 @@ Carried run_blocks(nn::Ctx& c, const Config& cfg, const Weights& w, const Mod& m
       slot.in = kv::block(refs, cfg.kv_heads, cfg.head_dim, index);
       slot.in_rows = refs.prefix_rows;
     }
+    slot.bias = boost.key_bias;
+    slot.bias_row0 = boost.row0;
+    slot.bias_row1 = boost.row1;
     auto projected = attend(c, b.attn, cfg.heads, cfg.kv_heads, cfg.head_dim, hidden, cfg.eps, normed,
                             rope, nullptr, 0, slot);
 
@@ -363,7 +371,7 @@ void project_latents(nn::Ctx& c, const Config& cfg, const Weights& w,
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
              const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
              nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const kv::Cache& refs,
-             nn::Tensor<__nv_bfloat16> out) {
+             const Boost& boost, nn::Tensor<__nv_bfloat16> out) {
   // Cached references never enter the sequence: they are attention keys the blocks reach for, so
   // the rows here stop at the split. Carried ones ride at the end of it.
   const bool cached = !refs.empty();
@@ -401,7 +409,7 @@ void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layo
     CUDA_CHECK(cudaMemcpyAsync(h.data, joint.data, h.bytes(), cudaMemcpyDeviceToDevice, c.stream));
 
   const Carried carried = run_blocks(c, cfg, w, mod, h, rope, ranges_dev, span_count, refs,
-                                     cached ? RefKv::read : RefKv::none);
+                                     cached ? RefKv::read : RefKv::none, boost);
   finish(c, cfg, w, layout, mod, h, carried, out);
 }
 
@@ -424,7 +432,7 @@ void fill_ref_cache(nn::Ctx& c, const Config& cfg, const Weights& w, const Layou
   auto h = c.alloc<__nv_bfloat16>(rows, cfg.hidden);
   if (!c.is_measuring())
     CUDA_CHECK(cudaMemcpyAsync(h.data, refs.data, h.bytes(), cudaMemcpyDeviceToDevice, c.stream));
-  run_blocks(c, cfg, w, mod, h, rope, nullptr, 0, cache, RefKv::fill);
+  run_blocks(c, cfg, w, mod, h, rope, nullptr, 0, cache, RefKv::fill, Boost{});
 }
 
 std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout) {
@@ -447,7 +455,7 @@ std::size_t scratch_bytes(const Config& cfg, const Weights& w, const Layout& lay
   const kv::Cache refs =
       cached_refs ? kv::Cache{nullptr, layout.ref_rows(), layout.ref_rows()} : kv::Cache{};
   const int rows = cached_refs ? layout.split() : layout.rows();
-  forward(c, cfg, w, layout, nullptr, nullptr, {nullptr, rows, cfg.hidden}, nullptr, refs, out);
+  forward(c, cfg, w, layout, nullptr, nullptr, {nullptr, rows, cfg.hidden}, nullptr, refs, Boost{}, out);
   return c.total_bytes();
 }
 

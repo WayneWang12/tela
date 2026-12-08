@@ -54,6 +54,14 @@ void apply_extra(Options& opts, std::string_view pair) {
     opts.ref_megapixels = mp;
     return;
   }
+  if (key == "ref-boost" || key == "ref-boost-a") {
+    const double w = read_number(key, value);
+    // Zero is a reference the image cannot see, which is a thing someone may want to measure; the
+    // ceiling is where the node that trained these adapters put its own.
+    if (!(w >= 0.0 && w <= 1000.0)) fail(key, value, "a weight in [0, 1000]");
+    (key == "ref-boost" ? opts.ref_boost : opts.ref_boost_a) = float(w);
+    return;
+  }
   if (key == "ref-kv-cache") {
     opts.ref_kv_cache = read_bool(key, value);
     return;

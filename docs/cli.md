@@ -573,6 +573,12 @@ tela render --checkpoint krea2_turbo_bf16.safetensors \
   --ref subject.png --lora <adapter>.safetensors:1.0 --ref-kv-cache on \
   --prompt "..." -o /tmp/edit.png
 
+# 2b. The same, with the subject weighted above everything else the image attends to
+tela render --checkpoint krea2_turbo_bf16.safetensors \
+  --ref scene.png --ref subject.png --lora <adapter>.safetensors:1.0 \
+  --ref-boost 2.5 --ref-boost-a 1.0 \
+  --prompt "..." -o /tmp/edit.png
+
 # 3. Repaint part of a picture and leave the rest alone
 tela render --checkpoint krea2_turbo_bf16.safetensors \
   --canvas base.png --mask region.png --denoise 0.8 \
@@ -591,6 +597,8 @@ tela render --checkpoint krea2_raw_bf16.safetensors --distilled off \
 | `--knots <s0,s1,...>` | — | An explicit sigma ladder, when the checkpoint ships one. Overrides `--distilled` entirely: the numbers come out of the distillation, not out of a formula. |
 | `--ref-megapixels <N>` | `1.0` | The area a reference is encoded at. The edit adapters were trained with references capped here, so this reproduces them -- but a reference only lines up with the target spatially when their latent grids agree, so raising it is sometimes the point. |
 | `--ref-kv-cache <on\|off>` | `off` | How the references reach the blocks. Off, they ride in the sequence and see the prompt, the noisy image, and each other. On, they are encoded once into keys and values and see only each other. |
+| `--ref-boost <w>` | `1.0` | What the last reference's keys count for against everything else the image attends to. The last reference is the subject; see below for the scale. |
+| `--ref-boost-a <w>` | `1.0` | The same for every earlier reference, which the convention takes as the scene. |
 | `--canvas <path>` | — | The picture to repaint into. Required by `--mask`. |
 | `--mask <path>` | — | Where to repaint: white repaints, black keeps. Required to be paired with `--canvas`. |
 | `--denoise <0..1>` | `1.0` | How much of the schedule to run, ComfyUI's rule: `int(steps / denoise)` steps, of which the last `steps` are taken. |
@@ -603,6 +611,16 @@ tela render --checkpoint krea2_raw_bf16.safetensors --distilled off \
   only to each other, and running such an adapter on the joint path is simply the wrong computation:
   it renders, and the picture comes out speckled. The reference implementation defaults the mode
   off, so this does too. It does also happen to be faster, since one pass replaces one per step.
+- **`--ref-boost` is an additive weight on the attention, not a blend.** Adding `log(w)` to a
+  reference's logits multiplies its share of each image row's attention by `w` once the softmax
+  renormalizes, so the image reads more off the reference and less off everything else. Only the
+  image's own rows carry it: a weight the prompt's rows saw too would renormalize straight back out.
+  The scale the edit adapters were trained against runs `1` for off, `2`-`3` for putting a subject
+  into a scene, `4` for a strong likeness, and above roughly `10` the render stops being a render.
+  With an adapter that was trained on references, raising it steers the likeness without collapsing
+  the picture into a copy of the reference -- measured on the identity adapter, `1.0` to `4.0` moves
+  the image by 25 dB while its distance from the reference picture barely changes. Without such an
+  adapter it does collapse, because the base model has never been shown a reference at all.
 - **Masks are reduced to the latent grid by area, not by peak.** A mask is mostly used with a
   feathered edge, and taking the maximum over each autoencoder cell would square that edge off into
   the blocky thing feathering exists to avoid. (H3's own inpainting keeps the peak reduction, which

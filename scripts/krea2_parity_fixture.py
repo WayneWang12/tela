@@ -19,6 +19,7 @@ activations are stored under `nopad.` and are the oracle the C++ port is measure
 
 import argparse
 import json
+import math
 import re
 import struct
 
@@ -139,6 +140,25 @@ def isolation_mask(total, split, device):
     mask = torch.ones(total, total, dtype=torch.bool, device=device)
     mask[split:, :split] = False
     return mask[None, None]
+
+
+BOOSTS = (0.4, 2.5)  # the scene reference, then the subject -- the node's own default for a subject
+
+
+def ref_boost_mask(total, split, ref_grids, boosts, device):
+    """An additive bias of log(w) on what the image's rows read off each reference's keys.
+
+    Adding log(w) before the softmax multiplies that key's share of it by w once it renormalizes.
+    Only the image's own rows carry it: a weight every row saw equally would renormalize away, and
+    the prompt's rows are not what a reference is being weighted for. Graded per reference, the last
+    one being the subject and any earlier one the scene."""
+    bias = torch.zeros(1, 1, total, total, dtype=torch.float32, device=device)
+    at = split
+    for (gh, gw), w in zip(ref_grids, boosts):
+        tokens = gh * gw
+        bias[:, :, TEXT_VALID:split, at:at + tokens] = math.log(max(w, 1e-4))
+        at += tokens
+    return bias
 
 
 def forward_with_refs(model, hidden, ref_tokens, encoder, timestep, ids, split, mask=None):
@@ -393,6 +413,17 @@ def main():
         ref_capture["cached.ref_kv"] = precompute_ref_kv(
             model, ref_tokens, timestep, ref_ids[split:]
         )
+    captured.clear()
+
+    # The same edit with the references weighted: the subject's keys counting for 2.5x what the
+    # image reads off everything else, the scene's for 0.4x. An additive log-weight is what the
+    # attention takes, so the bias rides in as a float mask -- SDPA adds a float mask to the logits.
+    with torch.no_grad():
+        boosted_out = forward_with_refs(
+            model, hidden, ref_tokens, trimmed, timestep, ref_ids, split,
+            mask=ref_boost_mask(ref_ids.shape[0], split, REF_GRIDS, BOOSTS, device),
+        )
+    ref_capture["boosted.output.sample"] = boosted_out
     captured.clear()
 
     # Isolation shifts the output only at one remove -- through the keys the target attends to --

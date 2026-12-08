@@ -48,6 +48,13 @@ struct Options : engine::Options {
   // is also the faster path, since one pass replaces one per step. An adapter wants the mode it was
   // trained under; the reference implementation defaults this off, so this does too.
   bool ref_kv_cache = false;
+  // What the references' keys count for against everything else the image attends to. One is what
+  // they were trained to count for; the adapters this reproduces were trained against a node whose
+  // own scale runs 2 to 3 for putting a subject into a scene and 4 for a strong likeness, with the
+  // last reference taken as the subject and any earlier one as the scene. Above roughly ten the
+  // image stops being a render of the prompt and becomes a copy of the reference.
+  float ref_boost = 1.0f;
+  float ref_boost_a = 1.0f;
 };
 
 Options resolve(const engine::Options& base);

@@ -124,6 +124,17 @@ void test_how_references_reach_the_blocks() {
   for (const char* bad_mp : {"ref-megapixels=0", "ref-megapixels=-1", "ref-megapixels=17", "ref-megapixels=x"})
     require(refusal({bad_mp}).find("ref-megapixels") != std::string::npos,
             std::string(bad_mp) + " is refused by name");
+
+  require(resolve({}).ref_boost == 1.0f && resolve({}).ref_boost_a == 1.0f,
+          "unset, the references count for what they were trained to count for");
+  require(resolve({"ref-boost=2.5"}).ref_boost == 2.5f, "--ref-boost weights the subject");
+  require(resolve({"ref-boost=2.5"}).ref_boost_a == 1.0f, "and leaves the scene where it was");
+  require(resolve({"ref-boost-a=0.4"}).ref_boost_a == 0.4f, "--ref-boost-a weights the scene");
+  // Zero is a reference the image cannot see, which is worth being able to ask for.
+  require(resolve({"ref-boost=0"}).ref_boost == 0.0f, "a weight of zero is a weight, not an unset flag");
+  for (const char* bad_w : {"ref-boost=-1", "ref-boost=1001", "ref-boost=x", "ref-boost-a=-0.5"})
+    require(refusal({bad_w}).find("ref-boost") != std::string::npos,
+            std::string(bad_w) + " is refused by name");
 }
 
 }

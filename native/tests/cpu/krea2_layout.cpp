@@ -113,10 +113,64 @@ void test_refuses_an_empty_request() {
 
 }
 
+// The two weights a render carries onto the keys they act on. Which span gets which is the whole
+// content of the feature: swap them and an adapter still runs, still folds, and puts the subject's
+// weight on the scene.
+void test_boost_weights_land_on_their_own_references() {
+  const krea2::Layout layout = krea2::Layout::plan(5, {4, 6}, {{3, 5}, {2, 2}});
+  const int scene_tokens = 15, subject_tokens = 4;
+  require(layout.ref_rows() == scene_tokens + subject_tokens, "the fixture's two references");
+
+  // Unset, or set to one, there is nothing to weight and nothing is allocated.
+  require(layout.boost_weights(1.0f, 1.0f, false).empty(), "a weight of one is no weight at all");
+  require(krea2::Layout::plan(5, {4, 6}).boost_weights(2.5f, 0.4f, false).empty(),
+          "a render with no references has nothing to weight");
+
+  // Carried: the references are the tail of the sequence, after text and image.
+  {
+    const std::vector<float> w = layout.boost_weights(2.5f, 0.4f, false);
+    require(w.size() == std::size_t(layout.rows()), "one weight per key of the joint sequence");
+    for (int i = 0; i < layout.split(); ++i) require(w[std::size_t(i)] == 0.f, "text and image carry none");
+    for (int i = 0; i < scene_tokens; ++i)
+      require(std::abs(w[std::size_t(layout.split() + i)] - std::log(0.4f)) < 1e-6f,
+              "the earlier reference is the scene");
+    for (int i = 0; i < subject_tokens; ++i)
+      require(std::abs(w[std::size_t(layout.split() + scene_tokens + i)] - std::log(2.5f)) < 1e-6f,
+              "the last reference is the subject");
+  }
+
+  // Cached: the references are a prefix the kernel walks first, so they come first here too.
+  {
+    const std::vector<float> w = layout.boost_weights(2.5f, 0.4f, true);
+    require(w.size() == std::size_t(layout.ref_rows() + layout.split()),
+            "one weight per key, the prefix's rows and then the sequence's");
+    require(std::abs(w[0] - std::log(0.4f)) < 1e-6f, "the prefix starts with the scene");
+    require(std::abs(w[std::size_t(scene_tokens)] - std::log(2.5f)) < 1e-6f, "then the subject");
+    for (int i = 0; i < layout.split(); ++i)
+      require(w[std::size_t(layout.ref_rows() + i)] == 0.f, "and the sequence itself carries none");
+  }
+
+  // A single reference is the subject, not the scene -- the convention reads from the end.
+  {
+    const krea2::Layout one = krea2::Layout::plan(5, {4, 6}, {{2, 2}});
+    const std::vector<float> w = one.boost_weights(2.5f, 0.4f, false);
+    require(std::abs(w[std::size_t(one.split())] - std::log(2.5f)) < 1e-6f,
+            "the only reference is the subject");
+  }
+
+  // Zero is a reference the image cannot see, and log(0) would be an infinity the kernel would
+  // carry into its softmax, so it is floored where the node that trained these adapters floors it.
+  {
+    const std::vector<float> w = layout.boost_weights(0.0f, 1.0f, false);
+    require(std::isfinite(w[std::size_t(layout.split() + scene_tokens)]), "a weight of zero stays finite");
+  }
+}
+
 int main() {
   return check::run("krea2_layout", [] {
     test_rows_are_text_then_image();
     test_refuses_an_empty_request();
+    test_boost_weights_land_on_their_own_references();
     test_rope_matches_reference(check::data("krea2/parity/krea2_block_fixture.safetensors"));
   });
 }

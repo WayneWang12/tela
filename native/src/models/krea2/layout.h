@@ -47,6 +47,13 @@ struct Layout {
   constexpr int rows() const noexcept { return split() + ref_rows(); }
 
   static Layout plan(int text_rows, Grid grid, std::vector<Grid> refs = {});
+
+  // One natural-log weight per key the attention walks, built from the two a render carries: the
+  // last reference is the subject and any earlier one the scene, which is the convention the edit
+  // adapters were trained under. `cached` says where the references sit -- ahead of the sequence as
+  // a prefix, or at the end of it -- because that is the order the kernel indexes the weights in.
+  // Empty when there is nothing to weight, which the caller takes as "no bias at all".
+  std::vector<float> boost_weights(float subject, float scene, bool cached) const;
 };
 
 // Interleaved (cos, sin) per rope channel pair per joint row: `head_dim / 2` pairs, the three axes

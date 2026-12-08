@@ -494,6 +494,20 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
         upload(at_zero.data(), at_zero.size() * sizeof(__nv_bfloat16)));
   }
 
+  // What the references' keys count for. One float per key the attention walks, in the order it
+  // walks them -- cached references sit ahead of the sequence, carried ones at its end -- and only
+  // the image's own rows read it, because a weight every row saw equally renormalizes straight back
+  // out. The last reference is the subject and any earlier one the scene, which is the convention
+  // the adapters were trained under.
+  krea2::Boost boost{};
+  const std::vector<float> boost_host = plan.boost_weights(opts.ref_boost, opts.ref_boost_a, cached_refs);
+  if (!boost_host.empty()) {
+    boost.key_bias =
+        static_cast<const float*>(upload(boost_host.data(), boost_host.size() * sizeof(float)));
+    boost.row0 = plan.text_rows;
+    boost.row1 = plan.split();
+  }
+
   // Encoding the references once: they are clean and attend only to each other, so what every step
   // needs from them is the same keys and values, and recomputing those per step would only cost
   // time. `rope_dev` holds the whole layout's rotation and the references' slice of it starts at
@@ -552,7 +566,7 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
          {latents, step_image_rows, cfg.patch_elems()}, {joint_dev, step_rows, cfg.hidden});
     nn::Ctx c = nn::Ctx::over(step_mem, step_bytes, stream);
     forward(c, cfg, dev->weights, plan, time_dev, step_zero, {joint_dev, step_rows, cfg.hidden}, rope_dev,
-            ref_cache, {out_dev, image_rows, cfg.patch_elems()});
+            ref_cache, boost, {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
     if (masked.mask != nullptr)
       latent::hold_outside(velocity, state, clean, masked, image_floats, sigmas[std::size_t(step)],

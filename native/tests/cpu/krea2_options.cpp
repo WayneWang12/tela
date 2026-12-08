@@ -98,6 +98,32 @@ void test_what_is_refused() {
   const std::string empty_vae = refusal({"vae="});
   require(empty_vae.find("vae") != std::string::npos,
           "an empty --vae is refused rather than silently clearing the default, got \"" + empty_vae + "\"");
+
+  // A mask says which part of a picture to repaint, so without one to repaint it means nothing.
+  // Accepting it and painting the whole frame would be the worst of the three answers.
+  engine::Options masked{};
+  masked.mask.path = "m.png";
+  const std::string lone_mask = check::error_of([&] { (void)krea2::resolve(masked); });
+  require(lone_mask.find("mask") != std::string::npos && lone_mask.find("canvas") != std::string::npos,
+          "--mask without --canvas names both, got \"" + lone_mask + "\"");
+}
+
+void test_how_references_reach_the_blocks() {
+  require(!resolve({}).ref_kv_cache,
+          "references ride in the sequence unless asked otherwise, which is the reference's default");
+  require(resolve({"ref-kv-cache=on"}).ref_kv_cache, "--ref-kv-cache on caches them instead");
+  require(!resolve({"ref-kv-cache=off"}).ref_kv_cache, "--ref-kv-cache off says so explicitly");
+  const std::string bad = refusal({"ref-kv-cache=cached"});
+  require(bad.find("on or off") != std::string::npos,
+          "--ref-kv-cache says what it wanted, got \"" + bad + "\"");
+
+  require(resolve({}).ref_megapixels == krea2::k_default_ref_megapixels,
+          "an unset --ref-megapixels matches what the adapters were trained under");
+  require(resolve({"ref-megapixels=2.3"}).ref_megapixels == 2.3,
+          "--ref-megapixels lifts the cap a canvas needs to share a grid with its reference");
+  for (const char* bad_mp : {"ref-megapixels=0", "ref-megapixels=-1", "ref-megapixels=17", "ref-megapixels=x"})
+    require(refusal({bad_mp}).find("ref-megapixels") != std::string::npos,
+            std::string(bad_mp) + " is refused by name");
 }
 
 }
@@ -109,5 +135,6 @@ int main() {
     test_the_boolean_spellings();
     test_an_explicit_ladder_is_the_schedule();
     test_what_is_refused();
+  test_how_references_reach_the_blocks();
   });
 }

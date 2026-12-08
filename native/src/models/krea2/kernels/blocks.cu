@@ -111,6 +111,39 @@ __global__ void renoise_kernel(float* __restrict__ state, const float* __restric
   state[i] = fmaf(sigma, state[i] - clean[i], clean[i]);
 }
 
+// Which autoencoder cell element `i` of the packed tokens came from. A token at `(ty, tx)` holds
+// `channels * patch * patch` elements, laid out channel-major with the patch's own rows and
+// columns inside each channel, so the cell is the token's corner plus that offset.
+__device__ inline float mask_at(const latent::Masked& m, std::size_t i) {
+  const int per_token = m.channels * m.patch * m.patch;
+  const int within = int(i % std::size_t(per_token));
+  const std::size_t token = i / std::size_t(per_token);
+  const int square = within % (m.patch * m.patch);
+  const int row = int(token / std::size_t(m.grid_w)) * m.patch + square / m.patch;
+  const int col = int(token % std::size_t(m.grid_w)) * m.patch + square % m.patch;
+  return m.mask[std::size_t(row) * std::size_t(m.grid_w * m.patch) + std::size_t(col)];
+}
+
+__global__ void renoise_masked_kernel(float* __restrict__ state, const float* __restrict__ clean,
+                                      const float* __restrict__ noise, latent::Masked m,
+                                      std::size_t count, float sigma) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= count) return;
+  const float keep = 1.f - mask_at(m, i);
+  const float forward = fmaf(sigma, noise[i] - clean[i], clean[i]);
+  state[i] = fmaf(keep, forward - state[i], state[i]);
+}
+
+__global__ void hold_outside_kernel(float* __restrict__ velocity, const float* __restrict__ state,
+                                    const float* __restrict__ clean, latent::Masked m,
+                                    std::size_t count, float sigma) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= count) return;
+  const float keep = 1.f - mask_at(m, i);
+  const float held = (state[i] - clean[i]) / sigma;
+  velocity[i] = fmaf(keep, held - velocity[i], velocity[i]);
+}
+
 }
 
 namespace modulation {
@@ -177,6 +210,22 @@ namespace latent {
 void renoise(float* state, const float* clean, std::size_t count, float sigma, cudaStream_t stream) {
   if (count == 0) return;
   renoise_kernel<<<blocks_for(count), k_threads, 0, stream>>>(state, clean, count, sigma);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void renoise_masked(float* state, const float* clean, const float* noise, const Masked& m,
+                    std::size_t count, float sigma, cudaStream_t stream) {
+  if (count == 0) return;
+  renoise_masked_kernel<<<blocks_for(count), k_threads, 0, stream>>>(state, clean, noise, m, count,
+                                                                     sigma);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void hold_outside(float* velocity, const float* state, const float* clean, const Masked& m,
+                  std::size_t count, float sigma, cudaStream_t stream) {
+  if (count == 0) return;
+  hold_outside_kernel<<<blocks_for(count), k_threads, 0, stream>>>(velocity, state, clean, m, count,
+                                                                   sigma);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -39,6 +39,10 @@ struct Config {
 
   int stages() const noexcept { return int(dim_mult.size()); }
 
+  // How much smaller a latent is than the picture. Every stage but the first halves each axis, so
+  // the usual four multipliers come to eight.
+  int spatial_scale() const noexcept { return 1 << (stages() - 1); }
+
   // The encoder walks the multipliers forwards: a stage widens to its own and reads the one before
   // it, so only the stages that widen need a projected shortcut.
   int down_in(int index) const noexcept;

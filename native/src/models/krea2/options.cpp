@@ -88,7 +88,9 @@ Options resolve(const engine::Options& base) {
   // from -- the render would silently start from noise and ignore the flag.
   if (out.denoise < 1.f - 1e-6f && out.canvas.empty())
     throw std::runtime_error("tela krea2: --denoise needs a --canvas to start from");
-  if (!out.mask.empty()) throw std::runtime_error("tela krea2: --mask is not read by this family yet");
+  if (!out.mask.empty() && out.canvas.empty())
+    throw std::runtime_error("tela krea2: --mask says which part of a picture to repaint, so it needs "
+                             "a --canvas to repaint part of");
   return out;
 }
 

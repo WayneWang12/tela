@@ -41,12 +41,20 @@ struct CropPlan {
   bool active = false;
 };
 
+// How a block of pixels becomes one latent cell. `peak` marks the cell if the mask touches it at
+// all, which is what a model conditioned on the mask wants -- a half-covered cell is a covered
+// one. `mean` keeps the fraction, which is what a sampler blending the two images wants, since
+// there a half is literally half of each and a feathered edge would otherwise come back hard.
+enum class Reduce { peak, mean };
+
 struct MaskGrid {
   int latent_channels = 16;
   int spatial_stride = 16;
   int spatial_multiple = 16;
   int temporal_stride = 1;
   std::span<const int> frame_starts;
+  // Last, because callers build this positionally and peak is what they all wanted.
+  Reduce reduce = Reduce::peak;
 };
 
 bool is_image_path(const std::filesystem::path& path);

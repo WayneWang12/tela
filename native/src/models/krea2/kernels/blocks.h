@@ -58,6 +58,32 @@ namespace latent {
 // holds the noise on the way in and the mixture on the way out.
 void renoise(float* state, const float* clean, std::size_t count, float sigma, cudaStream_t stream);
 
+// Where an inpainting mask lives relative to the packed tokens the sampler holds. A token folds a
+// `patch`-square of autoencoder cells into its channels, so a mask on the autoencoder's own grid
+// -- twice as fine as the token grid -- addresses what a repaint actually covers, and the user's
+// feathering survives at the resolution they drew it.
+struct Masked {
+  const float* mask = nullptr; // [grid_h * patch][grid_w * patch], 1 repaints and 0 keeps
+  int grid_w = 0;              // tokens across
+  int patch = 0;
+  int channels = 0;
+};
+
+// The forward process, held outside the mask. Inside it the sample is left to evolve; outside it
+// the sample is pulled back onto where the original sits at this noise level, so the kept region
+// never drifts. `noise` is the render's own, not a fresh draw, which is what makes the pull
+// consistent from one step to the next.
+void renoise_masked(float* state, const float* clean, const float* noise, const Masked& m,
+                    std::size_t count, float sigma, cudaStream_t stream);
+
+// Pins the kept region to the original in the prediction the step is about to take, which is what
+// makes the last step land on the original exactly rather than on what the model imagined there.
+// Applied to the velocity, since that is what the sampler steps along: the clean sample the model
+// predicts is `state - sigma * velocity`, so holding that to `clean` outside the mask is the same
+// as holding the velocity to `(state - clean) / sigma` there.
+void hold_outside(float* velocity, const float* state, const float* clean, const Masked& m,
+                  std::size_t count, float sigma, cudaStream_t stream);
+
 }
 
 namespace patch {

@@ -405,6 +405,11 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   // An edit starts from the canvas at the ladder's first noise level, not from noise. The canvas
   // is covered to the render's shape, encoded, and mixed with the seeded noise in the proportion
   // that level names -- so the same seed over the same canvas is the same starting point.
+  // An inpaint holds the kept region to the canvas at every step, so both the canvas's latents and
+  // the render's own noise have to outlive the block that makes them.
+  float* clean = nullptr;
+  float* noise_dev = nullptr;
+  latent::Masked masked{};
   if (canvas.count > 0) {
     const std::vector<std::uint8_t> fitted =
         h3::vae::fit_cover(canvas.frames.data(), canvas.width, canvas.height, out_w, out_h);
@@ -417,9 +422,27 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     vae::encode(vcfg, dev->vae_weights, canvas_dev, out_h, out_w, encode_mem, encode_scratch,
                 clean_planar, stream);
 
-    auto* clean = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
+    clean = static_cast<float*>(work.alloc(image_floats * sizeof(float), 256));
     patch::fold(clean_planar, vcfg.z_dim, cfg.patch_size, grid.height, grid.width, clean, stream);
     latent::renoise(state, clean, image_floats, sigmas.front(), stream);
+  }
+
+  // A repaint reaches the sampler on the autoencoder's grid, which is twice as fine as the token
+  // grid, and averaged rather than peaked: here a half-covered cell really is half of each image,
+  // and peaking it would square off a feathered edge the user drew on purpose.
+  if (!opts.mask.empty()) {
+    const std::vector<float> pixels = engine::inpaint::load_mask(opts.mask, 1, out_h, out_w);
+    const int cell = vcfg.spatial_scale();
+    const engine::inpaint::MaskGrid grid_spec{.latent_channels = 1,
+                                              .spatial_stride = cell,
+                                              .spatial_multiple = cfg.patch_size * cell,
+                                              .reduce = engine::inpaint::Reduce::mean};
+    const std::vector<float> cells = engine::inpaint::reduce_mask_to_latent(pixels, 1, out_h, out_w, grid_spec);
+    masked.mask = static_cast<const float*>(upload(cells.data(), cells.size() * sizeof(float)));
+    masked.grid_w = grid.width;
+    masked.patch = cfg.patch_size;
+    masked.channels = vcfg.z_dim;
+    noise_dev = static_cast<float*>(upload(seeded.data(), image_floats * sizeof(float)));
   }
 
   // The references are encoded once, into the rows after the target's. They never change across
@@ -519,6 +542,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
   for (int step = 0; step < steps; ++step) {
     const __nv_bfloat16* time_dev = time_all + std::size_t(step) * time_elems;
     step_begin.record(stream);
+    if (masked.mask != nullptr)
+      latent::renoise_masked(state, clean, noise_dev, masked, image_floats, sigmas[std::size_t(step)],
+                             stream);
     cast::narrow(state, image_floats, latents, stream);
 
     nn::Ctx pc = nn::Ctx::over(pack_mem, pack_bytes, stream);
@@ -528,6 +554,9 @@ engine::RenderResult Pipe::render(const h3_inputs& in, cudaStream_t stream, h3_p
     forward(c, cfg, dev->weights, plan, time_dev, step_zero, {joint_dev, step_rows, cfg.hidden}, rope_dev,
             ref_cache, {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
+    if (masked.mask != nullptr)
+      latent::hold_outside(velocity, state, clean, masked, image_floats, sigmas[std::size_t(step)],
+                           stream);
 
     // The flow-matching Euler step for a model that predicts the velocity: `x += dt * velocity`.
     // At the last step `dt == -sigma`, which lands exactly on the clean sample, so the schedule

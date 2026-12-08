@@ -1,0 +1,117 @@
+#include "models/common/stage.h"
+
+#include <cstring>
+#include <stdexcept>
+
+namespace h3::stage {
+namespace {
+
+const TensorView& bf16_only(const Safetensors& st, const std::string& name, const TensorView& view) {
+  if (view.dtype != Dtype::bf16)
+    throw std::runtime_error(st.path().string() + ": " + name + " is " + dtype_name(view.dtype) +
+                             ", this family loads bf16 weights");
+  return view;
+}
+
+}
+
+void* Staging::carve(const std::string& name, std::initializer_list<std::int64_t> shape) {
+  const TensorView& view = bf16_only(st, name, expect_float(st, name, shape));
+  void* dst = heap.alloc(view.bytes, k_align_bytes);
+  batch.push_back({dst, st.slice(view)});
+  return dst;
+}
+
+nn::Linear Staging::linear(const std::string& name, std::int64_t rows, std::int64_t cols) {
+  nn::Linear out{};
+  out.w.codes = carve(name, {rows, cols});
+  out.w.rows = int(rows);
+  out.w.cols = int(cols);
+  out.format = linear::Format::bf16;
+  return out;
+}
+
+nn::Linear Staging::rope_linear(const std::string& name, std::int64_t rows, std::int64_t cols,
+                                int head_dim) {
+  nn::Linear out{};
+  out.w.codes = const_cast<__nv_bfloat16*>(rope_paired(name, rows, cols, head_dim));
+  out.w.rows = int(rows);
+  out.w.cols = int(cols);
+  out.format = linear::Format::bf16;
+  return out;
+}
+
+const __nv_bfloat16* Staging::vector(const std::string& name, std::int64_t elems) {
+  return static_cast<const __nv_bfloat16*>(carve(name, {elems}));
+}
+
+const __nv_bfloat16* Staging::adopt(std::vector<__nv_bfloat16>&& host) {
+  owned.push_back(std::move(host));
+  const std::vector<__nv_bfloat16>& kept = owned.back();
+  const std::size_t bytes = kept.size() * sizeof(__nv_bfloat16);
+  void* dst = heap.alloc(bytes, k_align_bytes);
+  batch.push_back({dst, ByteSource{reinterpret_cast<const std::byte*>(kept.data()), bytes}});
+  return static_cast<const __nv_bfloat16*>(dst);
+}
+
+// The flash kernel rotates channel `d` against `d + head_dim/2`, while these checkpoints pair `2j`
+// with `2j+1`. Permuting the rows once here makes the two agree at no runtime cost: q and k get the
+// same permutation so their dot product is unchanged, v is left alone, and the output projection
+// consumes v's layout, not q's. A per-head q/k norm rides along as a single column.
+const __nv_bfloat16* Staging::rope_paired(const std::string& name, std::int64_t rows,
+                                          std::int64_t cols, int head_dim) {
+  const TensorView& view =
+      bf16_only(st, name, cols == 1 ? expect_float(st, name, {rows}) : expect_float(st, name, {rows, cols}));
+  if (rows % head_dim != 0)
+    throw std::runtime_error(st.path().string() + ": " + name + " has " + std::to_string(rows) +
+                             " rows, not a whole number of heads of " + std::to_string(head_dim));
+
+  const std::size_t width = std::size_t(cols);
+  const int half = head_dim / 2;
+  std::vector<__nv_bfloat16> dst(view.bytes / sizeof(__nv_bfloat16));
+  const auto* src = reinterpret_cast<const __nv_bfloat16*>(view.data);
+
+  for (std::int64_t h = 0; h < rows / head_dim; ++h) {
+    const std::size_t base = std::size_t(h) * std::size_t(head_dim) * width;
+    for (int j = 0; j < half; ++j) {
+      std::memcpy(&dst[base + std::size_t(j) * width], src + base + std::size_t(2 * j) * width,
+                  width * sizeof(__nv_bfloat16));
+      std::memcpy(&dst[base + std::size_t(half + j) * width], src + base + std::size_t(2 * j + 1) * width,
+                  width * sizeof(__nv_bfloat16));
+    }
+  }
+  return adopt(std::move(dst));
+}
+
+// This norm's checkpoint holds `scale - 1`, so the +1 folds in here and the kernel's plain
+// `x * inv * w` reproduces the reference's `x * rrms * (w + 1)`.
+std::vector<__nv_bfloat16> Staging::fold_zero_centered(const std::string& name, std::int64_t elems) {
+  expect_float(st, name, {elems});
+  std::vector<float> raw(static_cast<std::size_t>(elems));
+  read_into(st, name, raw.data(), raw.size());
+  std::vector<__nv_bfloat16> folded(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) folded[i] = __float2bfloat16_rn(raw[i] + 1.0f);
+  return folded;
+}
+
+const __nv_bfloat16* Staging::zero_centered(const std::string& name, std::int64_t elems) {
+  return adopt(fold_zero_centered(name, elems));
+}
+
+// A q/k norm that is both zero-centered and read by the rotating kernel: fold the +1 in, then move
+// its channels into the same half-split `rope_paired` gives the projection it scales.
+const __nv_bfloat16* Staging::zero_centered_paired(const std::string& name, std::int64_t head_dim) {
+  const std::vector<__nv_bfloat16> folded = fold_zero_centered(name, head_dim);
+  const std::size_t half = folded.size() / 2;
+  if (head_dim % 2 != 0)
+    throw std::runtime_error(st.path().string() + ": " + name + " has an odd head_dim " +
+                             std::to_string(head_dim) + ", which no rotary pairing can split");
+  std::vector<__nv_bfloat16> paired(folded.size());
+  for (std::size_t j = 0; j < half; ++j) {
+    paired[j] = folded[2 * j];
+    paired[half + j] = folded[2 * j + 1];
+  }
+  return adopt(std::move(paired));
+}
+
+}

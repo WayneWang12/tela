@@ -120,7 +120,7 @@ void test_matches_reference(const std::filesystem::path& fixture, const std::fil
 
 int main() {
   return check::run("qwenimage_prompt", [] {
-    test_matches_reference(check::data("parity/qi21_prompt_fixture.safetensors"),
+    test_matches_reference(check::data("qwen_image21/parity/qi21_prompt_fixture.safetensors"),
                            check::repo("native/assets/qwen2-tokenizer"));
   });
 }

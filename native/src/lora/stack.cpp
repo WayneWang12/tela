@@ -46,6 +46,19 @@ std::optional<float> metadata_alpha(const Safetensors& map, const std::filesyste
   }
 }
 
+// How an adapter's rows have to move before they line up with the weight they fold into.
+struct RowOrder {
+  bool swap_halves = false;
+  // Per-head width when the weight's rows were split from rotary pairs into halves; 0 when not.
+  int rope_head_dim = 0;
+
+  bool is_identity() const noexcept { return !swap_halves && rope_head_dim == 0; }
+};
+
+RowOrder up_order(const StackEntry& entry) noexcept {
+  return {entry.swap_up_halves, entry.rope_head_dim};
+}
+
 bool is_factor_dtype(Dtype d) { return d == Dtype::bf16 || d == Dtype::f16 || d == Dtype::f32; }
 
 std::string kohya_key(std::string_view key) {
@@ -110,7 +123,7 @@ void check_factors(const File& file, const Safetensors& map, const Linear& linea
 }
 
 std::vector<__nv_bfloat16> read_factor_host(const Safetensors& map, const std::string& name, const TensorView& view,
-                                            std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
+                                            std::int64_t dst_rows, std::int64_t dst_cols, RowOrder order) {
   const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
   const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols);
   std::vector<__nv_bfloat16> conv(dst_n, __float2bfloat16_rn(0.f));
@@ -122,11 +135,28 @@ std::vector<__nv_bfloat16> read_factor_host(const Safetensors& map, const std::s
     for (std::size_t r = 0; r < sr; ++r)
       std::copy_n(raw.data() + r * sc, sc, conv.data() + r * std::size_t(dst_cols));
   }
-  if (swap_row_halves) {
-    if ((sr & 1u) != 0) throw std::runtime_error("lora: swap_row_halves requires even row count for " + name);
+  if (order.swap_halves) {
+    if ((sr & 1u) != 0) throw std::runtime_error("lora: swap_halves requires an even row count for " + name);
     const std::ptrdiff_t half = static_cast<std::ptrdiff_t>((sr / 2) * std::size_t(dst_cols));
     const std::ptrdiff_t total = static_cast<std::ptrdiff_t>(sr * std::size_t(dst_cols));
     std::rotate(conv.begin(), conv.begin() + half, conv.begin() + total);
+  }
+  if (order.rope_head_dim > 0) {
+    const std::size_t head = std::size_t(order.rope_head_dim), width = std::size_t(dst_cols);
+    if (head % 2 != 0 || sr % head != 0)
+      throw std::runtime_error("lora: " + name + " has " + std::to_string(sr) +
+                               " rows, not a whole number of even heads of " + std::to_string(head));
+    std::vector<__nv_bfloat16> paired(conv.size(), __float2bfloat16_rn(0.f));
+    for (std::size_t h = 0; h < sr / head; ++h) {
+      const std::size_t base = h * head * width;
+      for (std::size_t j = 0; j < head / 2; ++j) {
+        std::copy_n(conv.begin() + std::ptrdiff_t(base + 2 * j * width), width,
+                    paired.begin() + std::ptrdiff_t(base + j * width));
+        std::copy_n(conv.begin() + std::ptrdiff_t(base + (2 * j + 1) * width), width,
+                    paired.begin() + std::ptrdiff_t(base + (head / 2 + j) * width));
+      }
+    }
+    conv = std::move(paired);
   }
   return conv;
 }
@@ -221,8 +251,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
                                  "') names no linear of the model");
       if (ct.kind == TensorKind::down) {
         check_factors(file, map, *target, raw_key, ct.pair, row_offset, from_alias);
-        stack.by_target[target->key].push_back(
-            {file_idx, std::string(raw_key), ct.pair.down, ct.pair.up, row_offset, swap_up_halves});
+        stack.by_target[target->key].push_back({file_idx, std::string(raw_key), ct.pair.down, ct.pair.up,
+                                                row_offset, swap_up_halves, target->rope_head_dim});
       } else if (ct.kind == TensorKind::up) {
         if (!map.has(std::string(raw_key) + std::string(ct.pair.down)))
           throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name +
@@ -254,8 +284,8 @@ std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_
   for_each_factor(stack, apply, key,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
-                    out.push_back({.a = read_factor_host(map, a_name, a, pad_r, a.shape[1], false),
-                                   .b = read_factor_host(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
+                    out.push_back({.a = read_factor_host(map, a_name, a, pad_r, a.shape[1], RowOrder{}),
+                                   .b = read_factor_host(map, b_name, b, b.shape[0], pad_r, up_order(entry)),
                                    .rank = pad_r,
                                    .out_rows = int(b.shape[0]),
                                    .scale = scale,
@@ -269,13 +299,13 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
   std::vector<Factors> factors;
   auto* at = static_cast<std::byte*>(memory);
   auto upload = [&](const Safetensors& map, const std::string& name, const TensorView& view,
-                    std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
+                    std::int64_t dst_rows, std::int64_t dst_cols, RowOrder order) {
     const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
     const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols), dev_bytes = dst_n * sizeof(__nv_bfloat16);
-    if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
+    if (view.dtype == Dtype::bf16 && order.is_identity() && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
       CUDA_CHECK(cudaMemcpyAsync(at, view.data, dev_bytes, cudaMemcpyHostToDevice, stream));
     } else {
-      const std::vector<__nv_bfloat16> conv = read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves);
+      const std::vector<__nv_bfloat16> conv = read_factor_host(map, name, view, dst_rows, dst_cols, order);
       CUDA_CHECK(cudaMemcpyAsync(at, conv.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
     }
     const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
@@ -285,8 +315,8 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
   for_each_factor(stack, apply, key,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
-                    factors.push_back({.a = upload(map, a_name, a, pad_r, a.shape[1], false),
-                                       .b = upload(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
+                    factors.push_back({.a = upload(map, a_name, a, pad_r, a.shape[1], RowOrder{}),
+                                       .b = upload(map, b_name, b, b.shape[0], pad_r, up_order(entry)),
                                        .rank = pad_r,
                                        .out_rows = int(b.shape[0]),
                                        .scale = scale,

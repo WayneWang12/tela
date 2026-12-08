@@ -1,0 +1,55 @@
+#pragma once
+
+#include "core/heap.h"
+#include "core/safetensors.h"
+#include "nn/linear.h"
+
+#include <cuda_bf16.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+namespace h3::stage {
+
+inline constexpr std::size_t k_align_bytes = 256;
+
+constexpr std::size_t align_up(std::size_t bytes) {
+  return (bytes + k_align_bytes - 1) / k_align_bytes * k_align_bytes;
+}
+
+// One bf16 weight plane's share of VRAM, so a family can size its heap before opening it.
+constexpr std::size_t plane_bytes(std::int64_t rows, std::int64_t cols) {
+  return align_up(std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16));
+}
+
+// Carves a checkpoint's tensors one heap allocation at a time and collects them into a single
+// upload batch. Two readers do real work on the way: `rope_paired` reorders a projection's rows
+// into the half-split the flash kernel rotates, and `zero_centered` folds in the `+1` that a
+// zero-centered RMS norm's checkpoint leaves out. Both keep a host copy alive in `owned` until the
+// batch has been uploaded.
+struct Staging {
+  const Safetensors& st;
+  Heap& heap;
+  std::vector<DevCopy> batch;
+  std::vector<std::vector<__nv_bfloat16>> owned;
+
+  Staging(const Safetensors& file, Heap& h) : st(file), heap(h) {}
+
+  void* carve(const std::string& name, std::initializer_list<std::int64_t> shape);
+  nn::Linear linear(const std::string& name, std::int64_t rows, std::int64_t cols);
+  nn::Linear rope_linear(const std::string& name, std::int64_t rows, std::int64_t cols, int head_dim);
+  const __nv_bfloat16* vector(const std::string& name, std::int64_t elems);
+  const __nv_bfloat16* rope_paired(const std::string& name, std::int64_t rows, std::int64_t cols,
+                                   int head_dim);
+  const __nv_bfloat16* zero_centered(const std::string& name, std::int64_t elems);
+  const __nv_bfloat16* zero_centered_paired(const std::string& name, std::int64_t head_dim);
+
+ private:
+  std::vector<__nv_bfloat16> fold_zero_centered(const std::string& name, std::int64_t elems);
+  const __nv_bfloat16* adopt(std::vector<__nv_bfloat16>&& host);
+};
+
+}

@@ -66,5 +66,5 @@ void test_matches_reference(const std::filesystem::path& fixture) {
 
 int main() {
   return check::run("noise",
-                    [] { test_matches_reference(check::data("parity/qi21_noise_fixture.safetensors")); });
+                    [] { test_matches_reference(check::data("qwen_image21/parity/qi21_noise_fixture.safetensors")); });
 }

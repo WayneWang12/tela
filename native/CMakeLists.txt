@@ -167,6 +167,7 @@ h3_apply_warnings(h3_nn)
 add_library(h3_common STATIC
   src/models/common/graph.cpp
   src/models/common/noise.cpp
+  src/models/common/stage.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -260,6 +261,8 @@ h3_apply_warnings(h3_qwenimage)
 
 add_library(h3_krea2 STATIC
   src/models/krea2/config.cpp
+  src/models/krea2/layout.cpp
+  src/models/krea2/weights.cpp
 )
 target_link_libraries(h3_krea2 PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
 h3_apply_warnings(h3_krea2)
@@ -513,6 +516,8 @@ if(H3_TESTS)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu noise tests/cpu/noise.cpp h3_common)
   h3_add_test(cpu krea2_config tests/cpu/krea2_config.cpp h3_krea2 h3_core)
+  h3_add_test(cpu krea2_layout tests/cpu/krea2_layout.cpp h3_krea2 h3_core)
+  h3_add_test(cpu krea2_lora tests/cpu/krea2_lora.cpp h3_krea2 h3_lora h3_core)
   h3_add_test(cpu qwenimage_config tests/cpu/qwenimage_config.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_layout tests/cpu/qwenimage_layout.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_prompt tests/cpu/qwenimage_prompt.cpp h3_qwenimage)

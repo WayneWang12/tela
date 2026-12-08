@@ -140,7 +140,7 @@ int main() {
   return check::run("qwenimage_layout", [] {
     test_refuses_mismatched_extents();
     const std::filesystem::path fixture =
-        check::data("parity/qi21_block_fixture.safetensors");
+        check::data("qwen_image21/parity/qi21_block_fixture.safetensors");
     test_matches_reference(fixture);
     test_rope_matches_reference(fixture);
   });

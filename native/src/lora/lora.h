@@ -64,6 +64,11 @@ struct Linear {
   std::string key;
   int rows = 0;
   int cols = 0;
+  // Non-zero when the family reordered this projection's output rows -- per head of this width --
+  // from rotary pairs `(2j, 2j+1)` into the low and high halves the flash kernel rotates against
+  // each other. An adapter's `lora_up` rows have to make the same move, or its delta lands on the
+  // wrong channels of a weight that has already been permuted.
+  int rope_head_dim = 0;
 };
 
 struct StackEntry {
@@ -73,6 +78,7 @@ struct StackEntry {
   std::string_view up_suffix;
   int row_offset = 0;
   bool swap_up_halves = false;
+  int rope_head_dim = 0;
 };
 
 struct Stack {

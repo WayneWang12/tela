@@ -219,7 +219,7 @@ void test_reads_the_shipped_checkpoint() {
     std::puts("krea2 config: shipped checkpoint skipped (no H3_DATA)");
     return;
   }
-  const fs::path at = fs::path(root) / "diffusion_models" / "krea2_turbo_bf16.safetensors";
+  const fs::path at = fs::path(root) / "krea2" / "diffusion_models" / "krea2_turbo_bf16.safetensors";
   std::error_code ec;
   if (!fs::exists(at, ec)) {
     std::puts(("krea2 config: shipped checkpoint skipped (no " + at.string() + ")").c_str());

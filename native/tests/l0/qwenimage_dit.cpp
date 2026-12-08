@@ -229,6 +229,6 @@ void test_forward_matches_reference(const std::filesystem::path& fixture) {
 
 int main() {
   return check::run("qwenimage_dit", [] {
-    test_forward_matches_reference(check::data("parity/qi21_block_fixture.safetensors"));
+    test_forward_matches_reference(check::data("qwen_image21/parity/qi21_block_fixture.safetensors"));
   });
 }

@@ -1,0 +1,122 @@
+#include "check.h"
+#include "core/safetensors.h"
+#include "models/krea2/layout.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace h3;
+using check::require;
+
+// What scripts/krea2_parity_fixture.py dumps: a 4x6 token grid behind seven text rows, with the
+// miniature rope axes (8, 12, 12) tiling a 32-wide head at theta 1000.
+constexpr int k_grid_h = 4, k_grid_w = 6, k_text_rows = 7;
+constexpr int k_head_dim = 32;
+constexpr std::array<int, 3> k_axes = {8, 12, 12};
+
+std::vector<float> read_floats(const Safetensors& st, const std::string& name) {
+  const TensorView& v = st.at(name);
+  std::size_t count = 1;
+  for (std::int64_t d : v.shape) count *= std::size_t(d);
+  std::vector<float> out(count);
+  read_into(st, name, out.data(), count);
+  return out;
+}
+
+krea2::Config fixture_config() {
+  krea2::Config cfg{};
+  cfg.head_dim = k_head_dim;
+  cfg.rope_axes = k_axes;
+  cfg.rope_theta = krea2::k_rope_theta;
+  return cfg;
+}
+
+void test_rows_are_text_then_image() {
+  const krea2::Layout layout = krea2::Layout::plan(k_text_rows, {k_grid_h, k_grid_w});
+  require(layout.text_rows == k_text_rows, "the text rows come first");
+  require(layout.grid.tokens() == k_grid_h * k_grid_w,
+          "the grid is " + std::to_string(layout.grid.tokens()) + " tokens");
+  require(layout.rows() == k_text_rows + k_grid_h * k_grid_w,
+          "the joint sequence is text + image, got " + std::to_string(layout.rows()));
+}
+
+// The reference stores `cos` and `sin` repeat-interleaved to the full head width, so channel `2j`
+// and `2j+1` carry the same angle. tela keeps one (cos, sin) per pair, which is the same table
+// without the duplication -- this reads the even channel out of the reference to compare.
+void test_rope_matches_reference(const std::filesystem::path& fixture) {
+  const Safetensors st(fixture);
+  const krea2::Config cfg = fixture_config();
+  const krea2::Layout layout = krea2::Layout::plan(k_text_rows, {k_grid_h, k_grid_w});
+  const std::vector<float2> got = krea2::rope_table(cfg, layout);
+
+  const std::vector<float> cos = read_floats(st, "stage.rotary_emb.cos");
+  const std::vector<float> sin = read_floats(st, "stage.rotary_emb.sin");
+  const std::size_t rows = std::size_t(layout.rows()), pairs = std::size_t(k_head_dim / 2);
+  require(cos.size() == rows * std::size_t(k_head_dim),
+          "the reference table is (rows, head_dim), got " + std::to_string(cos.size()));
+  require(sin.size() == cos.size(), "cos and sin have the same extent");
+  require(got.size() == rows * pairs, "tela's table is (rows, pairs)");
+
+  double worst = 0;
+  std::size_t worst_at = 0;
+  std::vector<double> errs(got.size());
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t j = 0; j < pairs; ++j) {
+      const std::size_t mine = r * pairs + j, theirs = r * std::size_t(k_head_dim) + 2 * j;
+      const double dc = double(got[mine].x) - double(cos[theirs]);
+      const double ds = double(got[mine].y) - double(sin[theirs]);
+      errs[mine] = std::sqrt(dc * dc + ds * ds);
+      if (errs[mine] > worst) worst = errs[mine], worst_at = mine;
+      // The duplicated odd channel has to agree too, or the two sides disagree about the pairing.
+      require(cos[theirs] == cos[theirs + 1] && sin[theirs] == sin[theirs + 1],
+              "the reference repeat-interleaves each pair (row " + std::to_string(r) + ", pair " +
+                  std::to_string(j) + ")");
+    }
+  }
+  std::vector<double> sorted = errs;
+  std::sort(sorted.begin(), sorted.end());
+  std::printf("  rope deviation: median=%.3e worst=%.3e at row %zu\n", sorted[sorted.size() / 2], worst,
+              worst_at / pairs);
+
+  // Both sides take the angle in double and round once to float, so only float rounding survives.
+  require(worst < 5e-6, "rope table matches the reference (worst " + std::to_string(worst) + ")");
+  require(sorted[sorted.size() / 2] < 1e-6,
+          "the deviation is rounding, not an offset (median " + std::to_string(sorted[sorted.size() / 2]) + ")");
+
+  // Text rows sit at the origin on all three axes, so their rotation is the identity. If that ever
+  // stops holding, dropping the padding rows stops being equivalent to masking them.
+  for (std::size_t j = 0; j < pairs; ++j)
+    require(got[j].x == 1.f && got[j].y == 0.f, "a text row does not rotate (pair " + std::to_string(j) + ")");
+}
+
+void test_refuses_an_empty_request() {
+  const std::string no_text = check::error_of([] { krea2::Layout::plan(0, {4, 6}); });
+  require(no_text.find("no text rows") != std::string::npos, "an empty prompt is refused: " + no_text);
+
+  const std::string no_grid = check::error_of([] { krea2::Layout::plan(7, {0, 6}); });
+  require(no_grid.find("token grid must be positive") != std::string::npos,
+          "an empty grid is refused: " + no_grid);
+
+  krea2::Config cfg = fixture_config();
+  cfg.rope_axes = {8, 12, 10};  // 30, not the 32-wide head
+  const std::string bad_axes =
+      check::error_of([&] { (void)krea2::rope_table(cfg, krea2::Layout::plan(7, {4, 6})); });
+  require(bad_axes.find("do not tile one head") != std::string::npos,
+          "axes that do not fill a head are refused: " + bad_axes);
+}
+
+}
+
+int main() {
+  return check::run("krea2_layout", [] {
+    test_rows_are_text_then_image();
+    test_refuses_an_empty_request();
+    test_rope_matches_reference(check::data("krea2/parity/krea2_block_fixture.safetensors"));
+  });
+}

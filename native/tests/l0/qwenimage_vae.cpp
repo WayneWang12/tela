@@ -200,6 +200,6 @@ void test_round_trip_matches_reference(const std::filesystem::path& fixture) {
 
 int main() {
   return check::run("qwenimage_vae", [] {
-    test_round_trip_matches_reference(check::data("parity/qi21_vae_fixture.safetensors"));
+    test_round_trip_matches_reference(check::data("qwen_image21/parity/qi21_vae_fixture.safetensors"));
   });
 }

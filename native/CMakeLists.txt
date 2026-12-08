@@ -258,6 +258,12 @@ add_library(h3_qwenimage STATIC
 target_link_libraries(h3_qwenimage PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
 h3_apply_warnings(h3_qwenimage)
 
+add_library(h3_krea2 STATIC
+  src/models/krea2/config.cpp
+)
+target_link_libraries(h3_krea2 PUBLIC h3_qwen3vl h3_common h3_engine_util h3_nn h3_kernels h3_core)
+h3_apply_warnings(h3_krea2)
+
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -506,6 +512,7 @@ if(H3_TESTS)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu noise tests/cpu/noise.cpp h3_common)
+  h3_add_test(cpu krea2_config tests/cpu/krea2_config.cpp h3_krea2 h3_core)
   h3_add_test(cpu qwenimage_config tests/cpu/qwenimage_config.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_layout tests/cpu/qwenimage_layout.cpp h3_qwenimage h3_core)
   h3_add_test(cpu qwenimage_prompt tests/cpu/qwenimage_prompt.cpp h3_qwenimage)

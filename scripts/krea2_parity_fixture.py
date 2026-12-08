@@ -1,0 +1,270 @@
+"""Dump a miniature Krea 2 forward as a parity fixture for the tela C++ port.
+
+Weights are stored in bf16 (what tela loads); the reference runs in fp32 so the stored activations
+are a high-precision oracle, and the C++ side's bf16 error is measured against them. Per-block
+outputs are captured so a mismatch localises to one layer instead of the whole stack.
+
+The flat-name mapping is not guessed: `--check <real checkpoint>` asserts that the names this
+script writes are exactly the names the shipped Krea 2 checkpoint uses, once block indices are
+normalised. A rename that drifts fails here rather than halfway through a 28-block port.
+"""
+
+import argparse
+import json
+import re
+import struct
+
+import torch
+from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
+from safetensors.torch import save_file
+
+OUT = "/mnt/bn/wayne-h3-nas/krea2/parity/krea2_block_fixture.safetensors"
+
+CFG = dict(
+    in_channels=16,
+    # Four, not two: a block that reads the wrong block's state still looks almost right with two of
+    # them, and that bug shipped once already in the Qwen-Image port.
+    num_layers=4,
+    attention_head_dim=32,
+    # 4 query heads over 2 key/value heads, so the fixture actually exercises grouped-query attention
+    # the way the real 48/12 split does.
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    intermediate_size=96,
+    timestep_embed_dim=64,
+    text_hidden_dim=40,
+    num_text_layers=3,
+    text_num_attention_heads=2,
+    text_num_key_value_heads=2,
+    text_intermediate_size=80,
+    num_layerwise_text_blocks=2,
+    num_refiner_text_blocks=2,
+    axes_dims_rope=(8, 12, 12),
+    rope_theta=1000.0,
+    norm_eps=1e-5,
+)
+
+# A 4x6 latent grid, and seven text tokens of which the last two are padding -- the real pipeline
+# always passes a key-padding mask, so a fixture without one would not cover the mask at all.
+LATENT_H, LATENT_W = 4, 6
+TEXT_LEN, TEXT_VALID = 7, 5
+
+
+def build_inputs(device):
+    image_len = LATENT_H * LATENT_W
+    gen = torch.Generator(device="cpu").manual_seed(7)
+
+    hidden = torch.randn(1, image_len, CFG["in_channels"], generator=gen)
+    encoder = torch.randn(1, TEXT_LEN, CFG["num_text_layers"], CFG["text_hidden_dim"], generator=gen)
+
+    mask = torch.zeros(1, TEXT_LEN, dtype=torch.bool)
+    mask[0, :TEXT_VALID] = True
+
+    # Text rows carry no position; image rows carry the (t, h, w) latent-grid coordinate.
+    ids = torch.zeros(TEXT_LEN + image_len, 3, dtype=torch.float32)
+    rows = torch.arange(LATENT_H).repeat_interleave(LATENT_W)
+    cols = torch.arange(LATENT_W).repeat(LATENT_H)
+    ids[TEXT_LEN:, 1] = rows.float()
+    ids[TEXT_LEN:, 2] = cols.float()
+
+    return (
+        hidden.to(device),
+        encoder.to(device),
+        torch.tensor([0.7], dtype=torch.float32, device=device),
+        ids.to(device),
+        mask.to(device),
+    )
+
+
+# diffusers leaf -> the leaf the shipped checkpoint uses. Applied longest-first so `attn.norm_q`
+# wins over a bare `norm_q` and `txt_in.linear_1` over `linear_1`.
+LEAVES = {
+    "attn.to_q.weight": "attn.wq.weight",
+    "attn.to_k.weight": "attn.wk.weight",
+    "attn.to_v.weight": "attn.wv.weight",
+    "attn.to_gate.weight": "attn.gate.weight",
+    "attn.to_out.0.weight": "attn.wo.weight",
+    "attn.norm_q.weight": "attn.qknorm.qnorm.scale",
+    "attn.norm_k.weight": "attn.qknorm.knorm.scale",
+    "ff.gate.weight": "mlp.gate.weight",
+    "ff.up.weight": "mlp.up.weight",
+    "ff.down.weight": "mlp.down.weight",
+    "norm1.weight": "prenorm.scale",
+    "norm2.weight": "postnorm.scale",
+}
+
+ROOTS = {
+    "img_in.weight": "first.weight",
+    "img_in.bias": "first.bias",
+    "time_embed.linear_1.weight": "tmlp.0.weight",
+    "time_embed.linear_1.bias": "tmlp.0.bias",
+    "time_embed.linear_2.weight": "tmlp.2.weight",
+    "time_embed.linear_2.bias": "tmlp.2.bias",
+    "time_mod_proj.weight": "tproj.1.weight",
+    "time_mod_proj.bias": "tproj.1.bias",
+    "txt_in.norm.weight": "txtmlp.0.scale",
+    "txt_in.linear_1.weight": "txtmlp.1.weight",
+    "txt_in.linear_1.bias": "txtmlp.1.bias",
+    "txt_in.linear_2.weight": "txtmlp.3.weight",
+    "txt_in.linear_2.bias": "txtmlp.3.bias",
+    "text_fusion.projector.weight": "txtfusion.projector.weight",
+    "final_layer.scale_shift_table": "last.modulation.lin",
+    "final_layer.norm.weight": "last.norm.scale",
+    "final_layer.linear.weight": "last.linear.weight",
+    "final_layer.linear.bias": "last.linear.bias",
+}
+
+
+def to_flat(state):
+    """Rename diffusers' parameters to the names the shipped Krea 2 checkpoint uses."""
+    flat = {}
+    for key, value in state.items():
+        if key in ROOTS:
+            flat[ROOTS[key]] = value
+            continue
+
+        name = key
+        if name.startswith("transformer_blocks."):
+            name = "blocks." + name[len("transformer_blocks.") :]
+        elif name.startswith("text_fusion."):
+            name = "txtfusion." + name[len("text_fusion.") :]
+
+        # The per-block modulation table ships flattened; the final layer's ships as (2, hidden).
+        if name.endswith(".scale_shift_table"):
+            flat[name[: -len(".scale_shift_table")] + ".mod.lin"] = value.reshape(-1)
+            continue
+
+        for leaf in sorted(LEAVES, key=len, reverse=True):
+            if name.endswith("." + leaf):
+                name = name[: -len(leaf)] + LEAVES[leaf]
+                break
+        flat[name] = value
+    return flat
+
+
+def shapes_of(path):
+    with open(path, "rb") as f:
+        header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    header.pop("__metadata__", None)
+    return header
+
+
+def normalise(names):
+    """Collapse block indices so a 4-block fixture compares against a 28-block checkpoint."""
+    return {re.sub(r"\.(\d+)\.", ".N.", n) for n in names}
+
+
+def check_names(flat, real_path):
+    real = normalise(shapes_of(real_path))
+    mine = normalise(flat)
+    missing, extra = sorted(real - mine), sorted(mine - real)
+    for n in missing:
+        print(f"  checkpoint has, fixture does not: {n}")
+    for n in extra:
+        print(f"  fixture has, checkpoint does not: {n}")
+    if missing or extra:
+        raise SystemExit("flat-name mapping does not match the shipped checkpoint")
+    print(f"  name check OK: {len(mine)} distinct leaf names match {real_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--check", default=None, help="a real Krea 2 checkpoint to verify names against")
+    args = ap.parse_args()
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(1234)
+    model = Krea2Transformer2DModel(**CFG).to(device=device, dtype=torch.float32).eval()
+
+    # A freshly built model zeroes both the zero-centered norms (the model multiplies by
+    # `1 + weight`) and the modulation tables. Left that way the per-block gates come out near zero,
+    # every block is almost the identity, and the fixture would pass against a port that computed
+    # the blocks wrong. Give both real values first.
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith("scale_shift_table"):
+                p.normal_(0.0, 0.5)
+            elif p.dim() == 1 and "norm" in name:
+                p.normal_(0.0, 0.05)
+        # Round every weight through bf16 so the C++ side starts from bit-identical values.
+        for p in model.parameters():
+            p.copy_(p.to(torch.bfloat16).to(torch.float32))
+
+    hidden, encoder, timestep, ids, mask = build_inputs(device)
+
+    captured = {}
+
+    def keep(name):
+        def hook(_module, _inputs, out):
+            captured[name] = out.detach() if torch.is_tensor(out) else out
+
+        return hook
+
+    for index, block in enumerate(model.transformer_blocks):
+        block.register_forward_hook(keep(f"block_out.{index}"))
+    for index, block in enumerate(model.text_fusion.layerwise_blocks):
+        block.register_forward_hook(keep(f"txt_layerwise_out.{index}"))
+    for index, block in enumerate(model.text_fusion.refiner_blocks):
+        block.register_forward_hook(keep(f"txt_refiner_out.{index}"))
+
+    model.time_embed.register_forward_hook(keep("stage.temb"))
+    model.time_mod_proj.register_forward_hook(keep("stage.temb_mod"))
+    model.text_fusion.register_forward_hook(keep("stage.text_fusion"))
+    model.text_fusion.projector.register_forward_hook(keep("stage.text_projector"))
+    model.txt_in.register_forward_hook(keep("stage.txt_in"))
+    model.img_in.register_forward_hook(keep("stage.img_in"))
+    model.rotary_emb.register_forward_hook(keep("stage.rotary_emb"))
+
+    with torch.no_grad():
+        out = model(
+            hidden_states=hidden,
+            encoder_hidden_states=encoder,
+            timestep=timestep,
+            position_ids=ids,
+            encoder_attention_mask=mask,
+            return_dict=False,
+        )[0]
+
+    flat = to_flat(model.state_dict())
+    if args.check:
+        check_names(flat, args.check)
+
+    tensors = {k: v.detach().to(torch.bfloat16).cpu() for k, v in flat.items()}
+    tensors["input.hidden_states"] = hidden.cpu()
+    tensors["input.encoder_hidden_states"] = encoder.cpu()
+    tensors["input.timestep"] = timestep.cpu()
+    tensors["input.position_ids"] = ids.to(torch.int32).cpu()
+    tensors["input.encoder_attention_mask"] = mask.to(torch.uint8).cpu()
+    tensors["output.sample"] = out.float().cpu()
+    for name, value in captured.items():
+        # Cloned: the last refiner block's output *is* the text-fusion output, and safetensors
+        # refuses to write two names onto one buffer.
+        if torch.is_tensor(value):
+            tensors[name] = value.float().cpu().clone()
+        elif isinstance(value, tuple) and all(torch.is_tensor(v) for v in value):
+            # The rotary table comes back as a (cos, sin) pair.
+            for part, v in zip(("cos", "sin"), value):
+                tensors[f"{name}.{part}"] = v.float().cpu()
+
+    meta = {
+        "config": json.dumps({k: list(v) if isinstance(v, tuple) else v for k, v in CFG.items()}),
+        "latent_h": str(LATENT_H),
+        "latent_w": str(LATENT_W),
+        "text_len": str(TEXT_LEN),
+        "text_valid": str(TEXT_VALID),
+    }
+    save_file(tensors, args.out, metadata=meta)
+
+    print(f"wrote {args.out}")
+    print(f"  tensors       = {len(tensors)}")
+    print(f"  joint seq len = {captured['block_out.0'].shape[1]}")
+    print(f"  output.sample = {tuple(out.shape)}  absmax={out.abs().max():.6f}")
+    for name in sorted(tensors):
+        if name.startswith(("stage.", "block_out.", "txt_")):
+            t = tensors[name]
+            print(f"  {name:<26} {tuple(t.shape)}  absmax={t.abs().max():.6f}")
+
+
+if __name__ == "__main__":
+    main()

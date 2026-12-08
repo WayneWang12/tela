@@ -365,6 +365,10 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   constexpr int half_bytes = k_tile * k_row_bytes<D>;
   constexpr int stages = kv_stages_for<D, warps>;
   const float scale_log2 = (1.f / sqrtf(float(D))) * log2_e;
+  // `key_bias` is in natural-log units, but these logits have not been scaled yet: the softmax later
+  // multiplies them by `scale_log2`, so a weight of `w` has to enter as `ln(w) * sqrt(D)` to come out
+  // as `log2(w)` in the exponent.
+  const float bias_to_logit = sqrtf(float(D));
 
   extern __shared__ __align__(128) unsigned char smem[];
   __shared__ int seg_info[4];
@@ -499,9 +503,27 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
   };
 
+  // Adding to a masked logit leaves it at -INFINITY, so this runs after the masking and not before.
+  auto add_bias = [&](int key0, float (&s)[8][4]) {
+    const int q_row_0 = seg_begin + q_local0 + warp * 16 + gid;
+    const int q_row_1 = q_row_0 + 8;
+    const bool hot_0 = q_row_0 >= a.bias_row0 && q_row_0 < a.bias_row1;
+    const bool hot_1 = q_row_1 >= a.bias_row0 && q_row_1 < a.bias_row1;
+    if (!hot_0 && !hot_1) return;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c0 = key0 + nt * 8 + 2 * t4;
+      const float b0 = a.key_bias[c0] * bias_to_logit;
+      const float b1 = a.key_bias[c0 + 1] * bias_to_logit;
+      if (hot_0) s[nt][0] += b0, s[nt][1] += b1;
+      if (hot_1) s[nt][2] += b0, s[nt][3] += b1;
+    }
+  };
+
   auto apply_mask = [&](int t, float (&s)[8][4]) {
     if (t < n_prefix_tiles) {
       mask_tail(t * k_tile, prefix_rows, s);
+      if (a.key_bias != nullptr) add_bias(t * k_tile, s);
       return;
     }
     const int k0 = (t - n_prefix_tiles) * k_tile;
@@ -522,6 +544,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     } else {
       mask_tail(k0, seg_len, s);
     }
+    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, s);
   };
 
   if constexpr (stages > 0) {

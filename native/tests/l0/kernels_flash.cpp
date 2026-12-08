@@ -112,6 +112,9 @@ struct HostCase {
   int prefix_rows = 0;
   std::vector<__nv_bfloat16> prefix_qkv;
   std::vector<float2> prefix_rope;
+  // One natural-log weight per key, the prefix's rows first, acting on query rows [row0, row1).
+  std::vector<float> key_bias;
+  int bias_row0 = 0, bias_row1 = 0;
 };
 
 std::vector<double> run_fp64_oracle(const HostCase& c) {
@@ -170,6 +173,8 @@ std::vector<double> run_fp64_oracle(const HostCase& c) {
           double dot = 0.0;
           for (int d = 0; d < D; ++d) dot += qv[d] * kv[d];
           scores[ki] = dot * scale;
+          if (!c.key_bias.empty() && sb + qi >= c.bias_row0 && sb + qi < c.bias_row1)
+            scores[ki] += double(c.key_bias[ki]);
           if (scores[ki] > peak) peak = scores[ki];
         }
         double sum = 0.0;
@@ -275,6 +280,11 @@ std::vector<__nv_bfloat16> run_gpu(const HostCase& c) {
   a.segment_count = c.segments.empty() ? 1 : int(c.segments.size()) - 1;
   a.prefix = c.prefix_rows > 0 ? d_kv_cache.ptr : nullptr;
   a.prefix_rows = c.prefix_rows;
+  DevBuf<float> d_bias(c.key_bias.size());
+  if (!c.key_bias.empty()) {
+    d_bias.upload(c.key_bias.data(), c.key_bias.size());
+    a.logit_bias(d_bias.ptr, c.bias_row0, c.bias_row1);
+  }
   a.out = d_out.ptr;
   flash::attend(a, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -393,6 +403,73 @@ void test_builtin_oracles() {
       if (std::strcmp(sp.name, "builtin_vae_64_rms_rope24") == 0)
         check_or_die(hash == 0xc5c3989b58dedb7eull, "regression bit-lock mismatch on builtin_vae_64_rms_rope24 (sm_86/sm_89)");
     }
+  }
+}
+
+// Reference editing needs some keys to count for more than the prompt's, which is an additive bias
+// on the logits. Three things have to hold, and the first is the one a plausible-looking
+// implementation gets wrong: the bias is in natural-log units, so a weight of `w` has to survive the
+// kernel's own `1/sqrt(D)` scaling and come out multiplying that key's softmax share by exactly `w`.
+void test_logit_bias() {
+  std::printf("=== Additive logit bias ===\n");
+
+  constexpr int rows = 712, qh = 24, kvh = 8, D = 128;
+  constexpr int tgt0 = 120, tgt1 = 460;  // the rows that read the references
+  constexpr int ref0 = 460;              // the keys that are the references
+
+  const auto base = make_random_case(90210, rows, qh, kvh, D, false, flash::Norm::rms_weight, 1e-6f, 64,
+                                     flash::Mask::full, {0, rows});
+
+  // 1. A weight of 1 everywhere is no weight at all, and must not perturb a single bit -- otherwise
+  //    every caller that does not ask for a bias pays for one.
+  {
+    HostCase c = base;
+    c.key_bias.assign(rows, 0.f);
+    c.bias_row0 = tgt0;
+    c.bias_row1 = tgt1;
+    check_or_die(fnv1a_bf16(run_gpu(c)) == fnv1a_bf16(run_gpu(base)),
+                 "log(1) on every key leaves the result bit-identical");
+  }
+
+  // 2. A weight on EVERY key of a row cancels in the renormalization, bias or no bias. This is the
+  //    reason the bias needs a row range at all: boosting what every row sees equally is a no-op,
+  //    and a kernel that got the row range wrong would quietly become one.
+  {
+    HostCase c = base;
+    c.key_bias.assign(rows, std::log(3.7f));
+    c.bias_row0 = 0;
+    c.bias_row1 = rows;
+    const ErrStats e = per_head_rel_l2(run_gpu(c), run_fp64_oracle(base).data(), rows, qh, D);
+    check_or_die(e.max < 6e-3, "a weight on every key of a row renormalizes away, got rel_l2 " +
+                                          std::to_string(e.max));
+  }
+
+  // 3. The real case, against the fp64 oracle: a graded weight on the reference keys only, read only
+  //    by the target rows. Graded rather than uniform so a kernel that ignored the per-key values and
+  //    applied one scalar would fail, and spanning 1 so the untouched keys are in the same run.
+  {
+    HostCase c = base;
+    c.key_bias.assign(rows, 0.f);
+    for (int k = ref0; k < rows; ++k) c.key_bias[k] = std::log(0.25f + 0.02f * float(k - ref0));
+    c.bias_row0 = tgt0;
+    c.bias_row1 = tgt1;
+    const auto oracle = run_fp64_oracle(c);
+    const ErrStats e = per_head_rel_l2(run_gpu(c), oracle.data(), rows, qh, D);
+    std::printf("  graded bias on %d reference keys, read by rows [%d, %d): rel_l2 %.3e\n", rows - ref0, tgt0,
+                tgt1, e.max);
+    check_or_die(e.max < 6e-3, "the biased attention matches fp64, got rel_l2 " + std::to_string(e.max));
+
+    // And it has to have DONE something: the rows outside the range are untouched, the ones inside
+    // are not. Without this the whole case passes for a kernel that drops the bias on the floor.
+    const auto got = run_gpu(c), plain = run_gpu(base);
+    const std::size_t per_row = std::size_t(qh) * D;
+    auto differs = [&](int r) {
+      for (std::size_t i = 0; i < per_row; ++i)
+        if (float(got[std::size_t(r) * per_row + i]) != float(plain[std::size_t(r) * per_row + i])) return true;
+      return false;
+    };
+    check_or_die(!differs(tgt0 - 1) && !differs(tgt1), "rows outside the range are bit-identical");
+    check_or_die(differs(tgt0) && differs(tgt1 - 1), "rows inside the range moved");
   }
 }
 
@@ -663,6 +740,7 @@ int main() {
     test_builtin_oracles();
     test_fp16_fused_oracles();
     test_isolation_and_batch_identity();
+    test_logit_bias();
     test_golden_files();
   });
 }

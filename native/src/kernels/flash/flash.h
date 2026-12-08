@@ -46,6 +46,13 @@ struct Args {
   // Rows per head in the prefix buffer, when `prefix_rows` is only a leading part of it. Zero means
   // the buffer holds exactly `prefix_rows` rows per head.
   int prefix_stride = 0;
+  // An additive bias on the attention logits, in natural-log units: adding `log(w)` to a key's logit
+  // multiplies that key's share of the softmax by `w` before it renormalizes. One float per key the
+  // kernel attends to -- the prefix's rows first, then the segment's -- and in effect only for query
+  // rows in `[bias_row0, bias_row1)`, because a weight that applied to every row would renormalize
+  // away to nothing. Null for none, which is every caller but reference editing.
+  const float* key_bias = nullptr;
+  int bias_row0 = 0, bias_row1 = 0;
   __nv_bfloat16* kv_out = nullptr;
   // Run only the norm/rope/kv_out pass and leave the attention to later calls that reuse the
   // prepared q and k. A block-causal prefill prepares once, then attends once per segment.
@@ -88,6 +95,13 @@ struct Args {
     prefix = p;
     prefix_rows = r;
     prefix_stride = stride;
+    return *this;
+  }
+  // `rows` is one weight per key, as `key_bias` describes, and `[r0, r1)` the query rows it acts on.
+  Args& logit_bias(const float* rows, int r0, int r1) noexcept {
+    key_bias = rows;
+    bias_row0 = r0;
+    bias_row1 = r1;
     return *this;
   }
   Args& write_kv(__nv_bfloat16* dst) noexcept {

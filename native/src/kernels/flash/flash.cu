@@ -365,6 +365,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   constexpr int half_bytes = k_tile * k_row_bytes<D>;
   constexpr int stages = kv_stages_for<D, warps>;
   const float scale_log2 = (1.f / sqrtf(float(D))) * log2_e;
+  const float bias_to_logit = sqrtf(float(D));  // ln(w) -> unscaled logit; softmax applies scale_log2
 
   extern __shared__ __align__(128) unsigned char smem[];
   __shared__ int seg_info[4];
@@ -440,13 +441,15 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const T* k_ptr = reinterpret_cast<const T*>(a.k);
   const T* v_ptr = reinterpret_cast<const T*>(a.v);
   const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
-  const int prefix_rows = (is_causal && p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
-  const int n_prefix_tiles = is_causal ? ((prefix_rows + k_tile - 1) / k_tile) : 0;
+  // Every query sees it all.
+  const int prefix_rows = (p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
+  const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
   const int max_seg_k = is_causal ? min(seg_len, q_local0 + Br) : seg_len;
   const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
 
-  const T* pk_base = (is_causal && prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * prefix_rows * D) : k_ptr;
-  const T* pv_base = (is_causal && prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * prefix_rows * D) : v_ptr;
+  const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;  // heads may sit further apart
+  const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
+  const T* pv_base = (prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * p_stride * D) : v_ptr;
   const T* sk_base = k_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
   const T* sv_base = v_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
 
@@ -469,14 +472,11 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   };
 
   auto issue_half = [&](int t, bool is_v, uint32_t slot_base) {
-    if constexpr (is_causal) {
-      if (t < n_prefix_tiles) {
-        issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
-        return;
-      }
+    if (t < n_prefix_tiles) {
+      issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
+      return;
     }
-    const int j = is_causal ? (t - n_prefix_tiles) : t;
-    issue_tile(is_v ? sv_base : sk_base, j * k_tile, seg_len, a.row_stride, slot_base);
+    issue_tile(is_v ? sv_base : sk_base, (t - n_prefix_tiles) * k_tile, seg_len, a.row_stride, slot_base);
   };
 
   float o[o_ntiles][4];
@@ -485,21 +485,40 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   float m[2] = {-3e38f, -3e38f};
   float l[2] = {0.f, 0.f};
 
-  auto apply_mask = [&](int t, float (&s)[8][4]) {
-    if constexpr (is_causal) {
-      if (t < n_prefix_tiles) {
-        const int k0 = t * k_tile;
-        if (k0 + k_tile > prefix_rows) {
+  auto mask_tail = [&](int k0, int limit, float (&s)[8][4]) {  // keep only the rows that exist
+    if (k0 + k_tile <= limit) return;
 #pragma unroll
-          for (int nt = 0; nt < 8; ++nt) {
-            const int c0 = k0 + nt * 8 + 2 * t4;
-            if (c0 >= prefix_rows) s[nt][0] = s[nt][2] = -INFINITY;
-            if (c0 + 1 >= prefix_rows) s[nt][1] = s[nt][3] = -INFINITY;
-          }
-        }
-        return;
-      }
-      const int k0 = (t - n_prefix_tiles) * k_tile;
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c0 = k0 + nt * 8 + 2 * t4;
+      if (c0 >= limit) s[nt][0] = s[nt][2] = -INFINITY;
+      if (c0 + 1 >= limit) s[nt][1] = s[nt][3] = -INFINITY;
+    }
+  };
+
+  auto add_bias = [&](int key0, float (&s)[8][4]) {  // after masking: -INFINITY has to stay -INFINITY
+    const int q_row_0 = seg_begin + q_local0 + warp * 16 + gid;
+    const int q_row_1 = q_row_0 + 8;
+    const bool hot_0 = q_row_0 >= a.bias_row0 && q_row_0 < a.bias_row1;
+    const bool hot_1 = q_row_1 >= a.bias_row0 && q_row_1 < a.bias_row1;
+    if (!hot_0 && !hot_1) return;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c0 = key0 + nt * 8 + 2 * t4;
+      const float b0 = a.key_bias[c0] * bias_to_logit;
+      const float b1 = a.key_bias[c0 + 1] * bias_to_logit;
+      if (hot_0) s[nt][0] += b0, s[nt][1] += b1;
+      if (hot_1) s[nt][2] += b0, s[nt][3] += b1;
+    }
+  };
+
+  auto apply_mask = [&](int t, float (&s)[8][4]) {
+    if (t < n_prefix_tiles) {
+      mask_tail(t * k_tile, prefix_rows, s);
+      if (a.key_bias != nullptr) add_bias(t * k_tile, s);
+      return;
+    }
+    const int k0 = (t - n_prefix_tiles) * k_tile;
+    if constexpr (is_causal) {
       if (k0 + k_tile - 1 > q_local0) {
         const int q_row_0 = q_local0 + warp * 16 + gid;
         const int q_row_1 = q_row_0 + 8;
@@ -514,16 +533,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
         }
       }
     } else {
-      const int k0 = t * k_tile;
-      if (k0 + k_tile > seg_len) {
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-          const int c0 = k0 + nt * 8 + 2 * t4;
-          if (c0 >= seg_len) s[nt][0] = s[nt][2] = -INFINITY;
-          if (c0 + 1 >= seg_len) s[nt][1] = s[nt][3] = -INFINITY;
-        }
-      }
+      mask_tail(k0, seg_len, s);
     }
+    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, s);
   };
 
   if constexpr (stages > 0) {
@@ -639,6 +651,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     prepare_kernel<D, T><<<grid, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
   }
+  if (a.prepare_only) return;
 
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {

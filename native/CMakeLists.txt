@@ -336,6 +336,28 @@ target_include_directories(tela_relayvsr SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_relayvsr PRIVATE TELA_STATIC)
 tela_apply_warnings(tela_relayvsr)
 
+add_library(tela_qwenimage STATIC
+  src/models/qwenimage/config.cpp
+  src/models/qwenimage/dit.cpp
+  src/models/qwenimage/kernels/cast.cu
+  src/models/qwenimage/kernels/joint.cu
+  src/models/qwenimage/kernels/latent.cu
+  src/models/qwenimage/kernels/modulation.cu
+  src/models/qwenimage/layout.cpp
+  src/models/qwenimage/lora_fold.cpp
+  src/models/qwenimage/options.cpp
+  src/models/qwenimage/pipeline.cpp
+  src/models/qwenimage/prompt_format.cpp
+  src/models/qwenimage/schedule.cpp
+  src/models/qwenimage/stage.cpp
+  src/models/qwenimage/vae.cpp
+  src/models/qwenimage/vae_config.cpp
+  src/models/qwenimage/weights.cpp
+)
+target_link_libraries(tela_qwenimage PUBLIC tela_wan_vae tela_qwen3vl tela_common tela_engine_util)
+target_include_directories(tela_qwenimage SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_qwenimage)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_ext "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -398,7 +420,8 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr
+                                              tela_qwenimage tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -607,6 +630,11 @@ if(TELA_TESTS)
   tela_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp tela_plan)
   tela_add_test(cpu noise tests/cpu/noise.cpp tela_common)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
+  tela_add_test(cpu qwenimage_config tests/cpu/qwenimage_config.cpp tela_qwenimage tela_core)
+  tela_add_test(cpu qwenimage_layout tests/cpu/qwenimage_layout.cpp tela_qwenimage tela_core)
+  tela_add_test(cpu qwenimage_lora tests/cpu/qwenimage_lora.cpp tela_qwenimage tela_common)
+  tela_add_test(cpu qwenimage_prompt tests/cpu/qwenimage_prompt.cpp tela_qwenimage)
+  tela_add_test(cpu qwenimage_schedule tests/cpu/qwenimage_schedule.cpp tela_qwenimage)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
@@ -660,6 +688,8 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_controlnet tests/l0/kernels_controlnet.cpp tela_h3_dit)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
+  tela_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp tela_qwenimage)
+  tela_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp tela_qwenimage)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu tela_kernels)
   tela_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp tela_kernels)

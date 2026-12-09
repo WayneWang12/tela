@@ -204,11 +204,14 @@ tela_apply_warnings(tela_vram)
 
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
+  src/models/common/cast.cu
   src/models/common/graph.cpp
+  src/models/common/lora_fold.cpp
   src/models/common/horizon_basis.cu
   src/models/common/noise.cpp
   src/models/common/plato_key.cpp
   src/models/common/schedule.cpp
+  src/models/common/stage.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -339,17 +342,14 @@ tela_apply_warnings(tela_relayvsr)
 add_library(tela_qwenimage STATIC
   src/models/qwenimage/config.cpp
   src/models/qwenimage/dit.cpp
-  src/models/qwenimage/kernels/cast.cu
   src/models/qwenimage/kernels/joint.cu
   src/models/qwenimage/kernels/latent.cu
   src/models/qwenimage/kernels/modulation.cu
   src/models/qwenimage/layout.cpp
-  src/models/qwenimage/lora_fold.cpp
   src/models/qwenimage/options.cpp
   src/models/qwenimage/pipeline.cpp
   src/models/qwenimage/prompt_format.cpp
   src/models/qwenimage/schedule.cpp
-  src/models/qwenimage/stage.cpp
   src/models/qwenimage/vae.cpp
   src/models/qwenimage/vae_config.cpp
   src/models/qwenimage/weights.cpp

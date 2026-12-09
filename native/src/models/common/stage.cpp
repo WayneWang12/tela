@@ -1,4 +1,4 @@
-#include "models/qwenimage/stage.h"
+#include "models/common/stage.h"
 
 #include <cstring>
 #include <stdexcept>

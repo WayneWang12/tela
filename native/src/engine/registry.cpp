@@ -3,6 +3,7 @@
 #include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
+#include "models/krea2/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/relayvsr/pipeline.h"
 #include "models/seedvr2/pipeline.h"
@@ -32,6 +33,7 @@ std::span<const Family> builtin_families() {
       models::seedvr2::family(),
       models::relayvsr::family(),
       models::qwenimage::family(),
+      models::krea2::family(),
   };
   return k_families;
 }

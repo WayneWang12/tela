@@ -206,7 +206,9 @@ add_library(tela_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/noise.cpp
   src/models/common/plato_key.cpp
+  src/models/common/schedule.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -297,8 +299,10 @@ add_library(tela_wan_vae STATIC
   src/models/wan_vae/wan_vae_encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
   src/models/wan_vae/kernels/ops.cu
+  src/models/wan_vae/blocks.cpp
+  src/models/wan_vae/kernels/vae_kernels.cu
 )
-target_link_libraries(tela_wan_vae PUBLIC tela_common)
+target_link_libraries(tela_wan_vae PUBLIC tela_common tela_kernels tela_core)
 tela_apply_warnings(tela_wan_vae)
 
 add_library(tela_seedvr2 STATIC
@@ -601,6 +605,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp tela_plan)
+  tela_add_test(cpu noise tests/cpu/noise.cpp tela_common)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl)

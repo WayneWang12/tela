@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -112,7 +113,6 @@ struct HostCase {
   int prefix_rows = 0;
   std::vector<__nv_bfloat16> prefix_qkv;
   std::vector<float2> prefix_rope;
-  // One natural-log weight per key, the prefix's rows first, acting on query rows [row0, row1).
   std::vector<float> key_bias;
   int bias_row0 = 0, bias_row1 = 0;
 };
@@ -153,8 +153,6 @@ std::vector<double> run_fp64_oracle(const HostCase& c) {
   if (c.prefix_rows > 0) prep_all(c.prefix_qkv, c.prefix_rows, c.prefix_rope, pq64, pk64, pv64);
 
   std::vector<double> out(std::size_t(c.rows) * c.q_heads * D, 0.0);
-  // Every query row sees the whole prefix under both masks; `causal` additionally walks its own segment
-  // diagonally, which `k_end` below handles.
   const int P = c.prefix_rows;
 
   for (std::size_t s = 0; s + 1 < segs.size(); ++s) {
@@ -372,8 +370,6 @@ void test_builtin_oracles() {
   specs.push_back({"builtin_noprep_64",
                    make_random_case(105, 133, 8, 8, 64, false, flash::Norm::none, 0.f, 0, flash::Mask::full, {0, 133}),
                    1.5e-2});
-  // Block-causal decode and prefill: an always-visible prefix under `full`, the shape Qwen-Image 2.1 needs
-  // (head_dim 128, weighted QK-norm, one rope pair per two channels).
   specs.push_back({"builtin_blockcausal_prefix",
                    make_random_case(106, 197, 32, 32, 128, false, flash::Norm::rms_weight, 1e-6f, 64,
                                     flash::Mask::full, {0, 197}, 83),
@@ -403,20 +399,15 @@ void test_builtin_oracles() {
   }
 }
 
-// An additive logit bias in natural-log units. The trap a plausible implementation falls into: `w`
-// must survive the kernel's own 1/sqrt(D) scaling and still multiply that key's share by exactly `w`.
 void test_logit_bias() {
   std::printf("=== Additive logit bias ===\n");
 
   constexpr int rows = 712, qh = 24, kvh = 8, D = 128;
-  constexpr int tgt0 = 120, tgt1 = 460;  // the rows that read the references
-  constexpr int ref0 = 460;              // the keys that are the references
+  constexpr int tgt0 = 120, tgt1 = 460, ref0 = 460;
 
   const auto base = make_random_case(90210, rows, qh, kvh, D, false, flash::Norm::rms_weight, 1e-6f, 64,
                                      flash::Mask::full, {0, rows});
 
-  // 1. A weight of 1 everywhere is no weight at all, and must not perturb a single bit -- otherwise
-  //    every caller that does not ask for a bias pays for one.
   {
     HostCase c = base;
     c.key_bias.assign(rows, 0.f);
@@ -426,8 +417,6 @@ void test_logit_bias() {
                  "log(1) on every key leaves the result bit-identical");
   }
 
-  // 2. A weight on EVERY key of a row renormalizes away -- which is why the bias needs a row range
-  //    at all, and why a kernel that got that range wrong would quietly become a no-op.
   {
     HostCase c = base;
     c.key_bias.assign(rows, std::log(3.7f));
@@ -438,8 +427,6 @@ void test_logit_bias() {
                                           std::to_string(e.max));
   }
 
-  // 3. The real case against the fp64 oracle: graded, so a kernel applying one scalar instead of the
-  //    per-key values fails, and spanning 1 so the untouched keys sit in the same run.
   {
     HostCase c = base;
     c.key_bias.assign(rows, 0.f);
@@ -452,8 +439,6 @@ void test_logit_bias() {
                 tgt1, e.max);
     check_or_die(e.max < 6e-3, "the biased attention matches fp64, got rel_l2 " + std::to_string(e.max));
 
-    // And it has to have DONE something: the rows outside the range are untouched, the ones inside
-    // are not. Without this the whole case passes for a kernel that drops the bias on the floor.
     const auto got = run_gpu(c), plain = run_gpu(base);
     const std::size_t per_row = std::size_t(qh) * D;
     auto differs = [&](int r) {
@@ -464,6 +449,113 @@ void test_logit_bias() {
     check_or_die(!differs(tgt0 - 1) && !differs(tgt1), "rows outside the range are bit-identical");
     check_or_die(differs(tgt0) && differs(tgt1 - 1), "rows inside the range moved");
   }
+}
+
+void test_prefix_stride_and_prepare_only() {
+  std::printf("=== Prefix stride and prepare-only ===\n");
+
+  constexpr int prefix_rows = 192, rows = 712, qh = 24, kvh = 8, D = 128;
+  constexpr int pad = 37;
+
+  const HostCase c = make_random_case(4711, rows, qh, kvh, D, false, flash::Norm::rms_weight, 1e-6f, 64,
+                                      flash::Mask::full, {0, rows}, prefix_rows);
+
+  DevBuf<__nv_bfloat16> d_qkv(c.qkv.size()), d_pqkv(c.prefix_qkv.size());
+  d_qkv.upload(c.qkv.data(), c.qkv.size());
+  d_pqkv.upload(c.prefix_qkv.data(), c.prefix_qkv.size());
+  DevBuf<__nv_bfloat16> d_qn(c.q_norm.size()), d_kn(c.k_norm.size());
+  d_qn.upload(c.q_norm.data(), c.q_norm.size());
+  d_kn.upload(c.k_norm.data(), c.k_norm.size());
+  DevBuf<float2> d_rope(c.rope.size()), d_prope(c.prefix_rope.size());
+  d_rope.upload(c.rope.data(), c.rope.size());
+  d_prope.upload(c.prefix_rope.data(), c.prefix_rope.size());
+  DevBuf<std::int32_t> d_segs(c.segments.size());
+  d_segs.upload(c.segments.data(), c.segments.size());
+
+  // `prepare` normalizes and ropes q and k in place, so each pass starts from the raw rows again.
+  auto prefill = [&](__nv_bfloat16* cache, __nv_bfloat16* out, bool prepare_only) {
+    d_pqkv.upload(c.prefix_qkv.data(), c.prefix_qkv.size());
+    flash::Args pa{};
+    pa.q = d_pqkv.ptr;
+    pa.k = d_pqkv.ptr + c.k_offset;
+    pa.v = d_pqkv.ptr + c.v_offset;
+    pa.row_stride = c.row_stride;
+    pa.head_stride = c.head_stride;
+    pa.rows = prefix_rows;
+    pa.q_heads = qh;
+    pa.kv_heads = kvh;
+    pa.head_dim = D;
+    pa.norm = c.norm;
+    pa.q_norm = d_qn.ptr;
+    pa.k_norm = d_kn.ptr;
+    pa.eps = c.eps;
+    pa.rope = d_prope.ptr;
+    pa.rope_pairs = c.rope_pairs;
+    pa.mask = flash::Mask::causal;
+    pa.kv_out = cache;
+    pa.out = out;
+    pa.prepare_only = prepare_only;
+    flash::attend(pa, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  };
+
+  const std::size_t tight_n = std::size_t(2) * kvh * prefix_rows * D;
+  DevBuf<__nv_bfloat16> d_full_cache(tight_n), d_prep_cache(tight_n);
+  DevBuf<__nv_bfloat16> d_pout(std::size_t(prefix_rows) * qh * D);
+  prefill(d_full_cache.ptr, d_pout.ptr, false);
+  prefill(d_prep_cache.ptr, nullptr, true);
+
+  std::vector<__nv_bfloat16> full_cache(tight_n), prep_cache(tight_n);
+  d_full_cache.download(full_cache.data(), tight_n);
+  d_prep_cache.download(prep_cache.data(), tight_n);
+  check_or_die(fnv1a_bf16(full_cache) == fnv1a_bf16(prep_cache),
+               "prepare_only writes the same cache a full call does, with no out buffer");
+
+  const int stride = prefix_rows + pad;
+  std::vector<__nv_bfloat16> padded(std::size_t(2) * kvh * stride * D,
+                                    __float2bfloat16_rn(std::numeric_limits<float>::quiet_NaN()));
+  for (int head = 0; head < 2 * kvh; ++head)
+    for (int r = 0; r < prefix_rows; ++r)
+      std::memcpy(&padded[(std::size_t(head) * stride + r) * D], &prep_cache[(std::size_t(head) * prefix_rows + r) * D],
+                  std::size_t(D) * sizeof(__nv_bfloat16));
+  DevBuf<__nv_bfloat16> d_padded(padded.size());
+  d_padded.upload(padded.data(), padded.size());
+
+  DevBuf<__nv_bfloat16> d_out(std::size_t(rows) * qh * D);
+  flash::Args a{};
+  a.q = d_qkv.ptr;
+  a.k = d_qkv.ptr + c.k_offset;
+  a.v = d_qkv.ptr + c.v_offset;
+  a.row_stride = c.row_stride;
+  a.head_stride = c.head_stride;
+  a.rows = rows;
+  a.q_heads = qh;
+  a.kv_heads = kvh;
+  a.head_dim = D;
+  a.norm = c.norm;
+  a.q_norm = d_qn.ptr;
+  a.k_norm = d_kn.ptr;
+  a.eps = c.eps;
+  a.rope = d_rope.ptr;
+  a.rope_pairs = c.rope_pairs;
+  a.mask = flash::Mask::full;
+  a.segments = d_segs.ptr;
+  a.segment_count = 1;
+  a.out = d_out.ptr;
+  a.prefix_kv(d_padded.ptr, prefix_rows, stride);
+  flash::attend(a, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> wide(std::size_t(rows) * qh * D);
+  d_out.download(wide.data(), wide.size());
+
+  const auto tight_out = run_gpu(c);
+  check_or_die(fnv1a_bf16(wide) == fnv1a_bf16(tight_out),
+               "a cache padded with NaN past prefix_rows gives the bit-identical result");
+
+  const ErrStats e = per_head_rel_l2(wide, run_fp64_oracle(c).data(), rows, qh, D);
+  std::printf("  prefix %d rows at stride %d, %d query rows: rel_l2 %.3e\n", prefix_rows, stride, rows, e.max);
+  check_or_die(e.max < 6e-3, "the wide-stride prefix matches fp64, got rel_l2 " + std::to_string(e.max));
 }
 
 void test_isolation_and_batch_identity() {
@@ -792,6 +884,7 @@ int main(int argc, char** argv) {
     if (!fast) {
       test_isolation_and_batch_identity();
       test_logit_bias();
+      test_prefix_stride_and_prepare_only();
       test_golden_files();
     }
   });

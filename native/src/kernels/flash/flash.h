@@ -45,9 +45,9 @@ struct Args {
   int prefix_rows = 0;
   int prefix_stride = 0;  // rows per head in the prefix buffer; 0 means exactly `prefix_rows`
   const float* key_bias = nullptr;  // one ln(w) per key, prefix rows then segment; null for none
-  int bias_row0 = 0, bias_row1 = 0;  // query rows it acts on; a bias every row sees renormalizes away
+  int bias_row0 = 0, bias_row1 = 0;
   __nv_bfloat16* kv_out = nullptr;
-  bool prepare_only = false;  // norm/rope/kv_out pass only; later calls reuse the prepared q and k
+  bool prepare_only = false;
 
   __nv_bfloat16* out = nullptr;
 

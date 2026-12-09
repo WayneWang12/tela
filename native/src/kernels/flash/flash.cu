@@ -441,13 +441,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const T* k_ptr = reinterpret_cast<const T*>(a.k);
   const T* v_ptr = reinterpret_cast<const T*>(a.v);
   const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
-  // Every query sees it all.
   const int prefix_rows = (p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
   const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
   const int max_seg_k = is_causal ? min(seg_len, q_local0 + Br) : seg_len;
   const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
 
-  const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;  // heads may sit further apart
+  const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;
   const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
   const T* pv_base = (prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * p_stride * D) : v_ptr;
   const T* sk_base = k_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
@@ -485,7 +484,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   float m[2] = {-3e38f, -3e38f};
   float l[2] = {0.f, 0.f};
 
-  auto mask_tail = [&](int k0, int limit, float (&s)[8][4]) {  // keep only the rows that exist
+  auto mask_tail = [&](int k0, int limit, float (&s)[8][4]) {
     if (k0 + k_tile <= limit) return;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -495,7 +494,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
   };
 
-  auto add_bias = [&](int key0, float (&s)[8][4]) {  // after masking: -INFINITY has to stay -INFINITY
+  // `limit` is one past this tile's last real key: the lanes beyond it hold -INFINITY from the mask,
+  // and a +INFINITY or NaN read past `key_bias` would turn that into NaN instead of leaving it alone.
+  auto add_bias = [&](int key0, int limit, float (&s)[8][4]) {
     const int q_row_0 = seg_begin + q_local0 + warp * 16 + gid;
     const int q_row_1 = q_row_0 + 8;
     const bool hot_0 = q_row_0 >= a.bias_row0 && q_row_0 < a.bias_row1;
@@ -504,8 +505,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       const int c0 = key0 + nt * 8 + 2 * t4;
-      const float b0 = a.key_bias[c0] * bias_to_logit;
-      const float b1 = a.key_bias[c0 + 1] * bias_to_logit;
+      const float b0 = c0 < limit ? a.key_bias[c0] * bias_to_logit : 0.f;
+      const float b1 = c0 + 1 < limit ? a.key_bias[c0 + 1] * bias_to_logit : 0.f;
       if (hot_0) s[nt][0] += b0, s[nt][1] += b1;
       if (hot_1) s[nt][2] += b0, s[nt][3] += b1;
     }
@@ -514,7 +515,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   auto apply_mask = [&](int t, float (&s)[8][4]) {
     if (t < n_prefix_tiles) {
       mask_tail(t * k_tile, prefix_rows, s);
-      if (a.key_bias != nullptr) add_bias(t * k_tile, s);
+      if (a.key_bias != nullptr) add_bias(t * k_tile, prefix_rows, s);
       return;
     }
     const int k0 = (t - n_prefix_tiles) * k_tile;
@@ -535,7 +536,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     } else {
       mask_tail(k0, seg_len, s);
     }
-    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, s);
+    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, prefix_rows + seg_len, s);
   };
 
   if constexpr (stages > 0) {
@@ -683,7 +684,19 @@ void dispatch_dtype(const Args& args, cudaStream_t stream) {
 
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
-  H3_CHECK(args.q && args.k && args.v && args.out, "flash::attend: null q, k, v or out pointer");
+  H3_CHECK(args.q && args.k && args.v, "flash::attend: null q, k or v pointer");
+  H3_CHECK(args.out || args.prepare_only, "flash::attend: null out pointer without prepare_only");
+  H3_CHECK(args.prefix_rows >= 0 && (args.prefix_rows == 0 || args.prefix),
+           "flash::attend: prefix_rows " + std::to_string(args.prefix_rows) + " without a prefix pointer");
+  H3_CHECK(args.prefix_stride == 0 || args.prefix_stride >= args.prefix_rows,
+           "flash::attend: prefix_stride " + std::to_string(args.prefix_stride) + " below prefix_rows " +
+               std::to_string(args.prefix_rows));
+  H3_CHECK(!args.key_bias || args.segment_count <= 1,
+           "flash::attend: key_bias indexes one segment's keys, got segment_count " +
+               std::to_string(args.segment_count));
+  H3_CHECK(!args.key_bias || (args.bias_row0 >= 0 && args.bias_row1 <= args.rows),
+           "flash::attend: bias rows [" + std::to_string(args.bias_row0) + ", " + std::to_string(args.bias_row1) +
+               ") outside [0, " + std::to_string(args.rows) + ")");
   H3_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
            "flash::attend: invalid q_heads/kv_heads (" + std::to_string(args.q_heads) + "/" +
                std::to_string(args.kv_heads) + ")");

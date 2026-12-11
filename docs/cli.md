@@ -459,7 +459,7 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
 #   :quant=auto|int8|bf16   default auto = INT8-ConvRot (pre-quantized or on-the-fly on 256-aligned FP16/BF16); :quant=bf16 opts out
 #   :seed=<n>               override upscaler seed
 # RelayVSR modifiers (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`):
-#   :detail=<0..1>          Flash decoder residual detail strength over bicubic ×2 (default 1.0)
+#   :detail=<0..1>          Flash decoder residual detail strength over the bicubic base (default 1.0)
 #   :interval=<n>           keyframe stride for 3D video DiT conditioning (default 15)
 # SeedVR2 modifiers (`seedvr2`, `seedvr2-7b`):
 #   :color-fix=lab|wavelet|adain|off  (default lab)

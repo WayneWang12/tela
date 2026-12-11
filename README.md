@@ -73,7 +73,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 `tela` ships two zero-Python native C++20/CUDA 2D image and 3D video upscalers behind **one unified `--upscaler` flag** (defaulting to **`×2` scale** and **`INT8-ConvRot`**, with short aliases or full filepaths) — run standalone on any existing `.mp4` or `.png` with `-i` (preserving original FPS and audio untouched) or chained after any generator with automatic hard VRAM deload down to **`--vram-budget 3gb`**:
 
-- **RelayVSR (`--upscaler relayvsr`):** 1-step keyframe `INT8-ConvRot` Wan2.2-5B DiT + per-frame Flash VAE using shared zero-spill WMMA 2D sliding-window attention (`kernels/attn/window2d.cu`). Upscales 73 frames (`736×1312 → 1472×2624`) in **`3.07 s`** (`auto`, `5.97 GiB`) or **`2.81 s`** (`--vram-budget 3gb`, **`2.61 GiB`**, bit-exact) — **`2.63×–2.87×` faster than ComfyUI (`8.07 s`)** at `41.02 dB` / `0.983` SSIM, and **`0.88 s`** on 2D stills (`2244×2804`).
+- **RelayVSR (`--upscaler relayvsr` / `relayvsr-x4`):** 1-step keyframe `INT8-ConvRot` Wan2.2-5B DiT + per-frame Flash VAE using shared zero-spill WMMA 2D sliding-window attention (`kernels/attn/window2d.cu`). Runs at **`×2` or `×4`** from the matching checkpoint. Upscales 73 frames (`736×1312 → 1472×2624`) in **`3.07 s`** (`auto`, `5.97 GiB`) or **`2.81 s`** (`--vram-budget 3gb`, **`2.61 GiB`**, bit-exact) — **`2.63×–2.87×` faster than ComfyUI (`8.07 s`)** at `41.02 dB` / `0.983` SSIM, and **`0.88 s`** on 2D stills (`2244×2804`).
 - **SeedVR2 (`--upscaler seedvr2` / `seedvr2-7b`):** 1-step 3D shifted-window NaDiT + causal 3D EMA VAE + CIELAB/wavelet color matching. Defaults to **`×2` + `INT8-ConvRot`** (native pre-quantized 3B, or automatic on-the-fly ConvRot-256 INT8 on 7B Sharp FP16; pass `:quant=bf16` for BF16) — running **`1.75×–2.02×` faster than ComfyUI** (`62.7 s` 3B / `66.5 s` 7B INT8 / `76.8 s` 7B BF16 vs `116.9 s` / `134.5 s` on 73f `1472×2624`), and **`2.60–4.61 s`** on 2D stills.
 
 All renders below ran on **RTX 4090 (`sm_89`)** with `0` hot register spills and `0.00 MiB` VRAM leak; click any preview for the full-resolution MP4 with audio (or PNG):
@@ -91,6 +91,9 @@ tela render -i clip.mp4 --upscaler relayvsr -o clip_2x.mp4
 tela render -i clip.mp4 --upscaler seedvr2 -o clip_seedvr2_2x.mp4
 tela render -i clip.mp4 --upscaler seedvr2-7b -o clip_7b_int8_2x.mp4
 tela render -i face.png --upscaler /path/to/seedvr2_7b_sharp_fp16.safetensors:x2:quant=bf16 -o face_2x.png
+
+# RelayVSR also runs x4 from the x4 checkpoint (73f 736x1312 -> 2944x5248 in 51 s on one Ada card)
+tela render -i clip.mp4 --upscaler relayvsr-x4 -o clip_4x.mp4
 
 # 2. Chained: generate with MiniMax-H3 -> hard-deload -> 2x upscale in one command (works down to 3 GB VRAM)
 tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \

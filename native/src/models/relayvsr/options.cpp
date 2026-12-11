@@ -343,7 +343,8 @@ void validate(const engine::Options& base) {
         if (opts.scale && std::fabs(*opts.scale - float(upscale_factor)) > 1e-3f) {
           throw parse::ValidationError(
               "relayvsr: requested scale x" + std::to_string(*opts.scale) +
-                  " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor),
+                  " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor) +
+                  " (use --upscaler relayvsr-x2 or relayvsr-x4 to pick the matching weights)",
               "upscaler");
         }
       }

@@ -21,9 +21,6 @@ constexpr float k_bf16_tiny = 1.17549435e-38f;
 
 __device__ __forceinline__ float silu_f32(float v) { return v / (1.0f + __expf(-v)); }
 
-// The DiT's LQ tokens. x2 pixel-unshuffles the frame by 8; x4 bilinearly upsamples it 4x first and
-// unshuffles by 16, so either scale lands on the same latent grid, 3 * Unshuffle^2 columns per row, with
-// Unshuffle == 4 * upscale_factor and the grid stride 16 / upscale_factor.
 template <int Unshuffle, int Upsample>
 __global__ void u8_to_lq_kernel(const std::uint8_t* __restrict__ rgb_u8, __nv_bfloat16* __restrict__ out_rows,
                                 int frames, int h_in, int w_in, int h_lat, int w_lat) {
@@ -51,8 +48,6 @@ __global__ void u8_to_lq_kernel(const std::uint8_t* __restrict__ rgb_u8, __nv_bf
     const int sx = min(lx * Unshuffle + dx, w_in - 1);
     val = float(plane[(std::size_t(sy) * w_in + sx) * 3 + c]);
   } else {
-    // align_corners=false maps destination p to (p + 0.5) / Upsample - 0.5, edges clamped. The u8 -> [-1, 1]
-    // map is affine, so interpolating the raw samples and mapping once is the same value, two ops cheaper.
     const float fy = fmaf(float(ly * Unshuffle + dy) + 0.5f, 1.0f / float(Upsample), -0.5f);
     const float fx = fmaf(float(lx * Unshuffle + dx) + 0.5f, 1.0f / float(Upsample), -0.5f);
     const float y0f = floorf(fy), x0f = floorf(fx);
@@ -507,9 +502,7 @@ __global__ void __launch_bounds__(128, 4)
   }
 }
 
-// Cubic convolution with a = -0.75 and align_corners=false, matching the reference upsample: output p reads
-// src = (p + 0.5) / Scale - 0.5 with taps floor(src)-1 .. floor(src)+2. At Scale 2 the two phases evaluate to
-// the dyadic constants the x2-only path used to carry, exactly.
+// Keys cubic, a = -0.75: at Scale 2 both phases are ieee-exact dyadic, matching the x2 table they replace.
 template <int Scale>
 __device__ __forceinline__ int bicubic_taps(int p, float (&w)[4]) {
   constexpr float k_a = -0.75f;
@@ -556,9 +549,7 @@ __device__ __forceinline__ void eval_bicubic_pixel(const __nv_bfloat16* __restri
   out_rgb[2] = acc[2];
 }
 
-// One 16x16 output tile per cta. The low-res halo it needs is 16 / Scale + 4 wide: 16 / Scale source pixels
-// under the tile plus the cubic kernel's two taps either side. The residual is always a pixel-shuffle by 16,
-// at either scale, because the latent grid shrinks by exactly as much as the upscale grows.
+// smem halo is 16 / Scale + 4: the cta's 16x16 tile plus the cubic's two taps each side, or s_lr overruns.
 template <int Scale>
 __global__ void __launch_bounds__(256)
     fused_residual_bicubic_u8_kernel(const __nv_bfloat16* __restrict__ res_tokens,

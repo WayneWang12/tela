@@ -447,8 +447,6 @@ void RelayFlashVae::run_decode_frame(const __nv_bfloat16* lr_padded_dev, int con
   auto x = ctx.alloc<__nv_bfloat16>(rows, cfg_.dim);
   {
     auto enc_sc = ctx.scope();
-    // The LR encoder's three stages downsample by (2, 2, latent_stride / 4), so they multiply out to
-    // latent_stride at either scale: x4 runs the same third convolution the x2 weights carry, but at stride 1.
     const int stride4 = cfg_.latent_stride / 4;
     const int h1 = h_lq / 2, w1 = w_lq / 2;
     const int h2 = h1 / 2, w2 = w1 / 2;

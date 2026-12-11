@@ -23,8 +23,6 @@ using check::require;
 using namespace tela;
 using namespace tela::models::relayvsr;
 
-// The LQ tokens at both native scales: x2 samples the frame directly through an 8x8 unshuffle, x4 bilinearly
-// upsamples by 4 first and unshuffles by 16. Both land on the same latent grid, so one reference covers them.
 void check_lq(int upscale) {
   const int f = 2, h_in = 13, w_in = 19;
   const int unshuffle = 4 * upscale, cols = 3 * unshuffle * unshuffle, stride = 16 / upscale;
@@ -167,8 +165,6 @@ void test_full_rmsnorm_rope_and_kv_cache() {
   }
 }
 
-// Cubic convolution weights for output p at a given scale, derived here rather than tabulated so the test
-// does not restate the kernel. At scale 2 these must reproduce the dyadic table the x2-only path carried.
 int host_taps(int p, int scale, double (&w)[4]) {
   constexpr double a = -0.75;
   const double src = (double(p) + 0.5) / double(scale) - 0.5;
@@ -208,9 +204,18 @@ void check_bicubic(int upscale) {
                                   st.get());
   std::vector<float> got(std::size_t(3) * out_h * out_w);
   CUDA_CHECK(cudaMemcpyAsync(got.data(), d_f32.at(0), got.size() * sizeof(float), cudaMemcpyDeviceToHost, st.get()));
+
+  Arena d_u8;
+  d_u8.resize(std::size_t(out_h) * out_w * 3);
+  ops::fused_residual_bicubic_u8(reinterpret_cast<const __nv_bfloat16*>(d_res.at(0)),
+                                 reinterpret_cast<const __nv_bfloat16*>(d_lr.at(0)),
+                                 reinterpret_cast<std::uint8_t*>(d_u8.at(0)), h_lat, w_lat, out_h, out_w, detail,
+                                 upscale, st.get());
+  std::vector<std::uint8_t> got_u8(std::size_t(out_h) * out_w * 3);
+  CUDA_CHECK(cudaMemcpyAsync(got_u8.data(), d_u8.at(0), got_u8.size(), cudaMemcpyDeviceToHost, st.get()));
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
 
-  if (upscale == 2) {  // the weights the x2-only kernel used to hard-code, to the bit
+  if (upscale == 2) {
     constexpr double w_even[4] = {-9.0 / 256.0, 67.0 / 256.0, 225.0 / 256.0, -27.0 / 256.0};
     constexpr double w_odd[4] = {-27.0 / 256.0, 225.0 / 256.0, 67.0 / 256.0, -9.0 / 256.0};
     double w[4];
@@ -237,6 +242,10 @@ void check_bicubic(int upscale) {
         acc += double(detail) * double(__bfloat162float(res[(std::size_t(ly) * w_lat + lx) * 768 + c * 256 + sub]));
         const float g = got[(std::size_t(c) * out_h + y) * out_w + x];
         require(std::fabs(double(g) - acc) < 1e-5, tag + " + residual FP32 parity");
+        const double u = std::clamp((acc + 1.0) * 0.5, 0.0, 1.0) * 255.0 + 0.5;
+        const int want = int(u);
+        const int have = int(got_u8[(std::size_t(y) * out_w + x) * 3 + c]);
+        require(std::abs(have - want) <= 1, tag + " + residual u8 parity (shared-memory tile)");
       }
     }
   }

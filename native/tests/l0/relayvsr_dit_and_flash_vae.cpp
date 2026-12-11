@@ -185,7 +185,7 @@ void check_dit(int upscale) {
   dit.load(st_owner, *arch, linear::Format::int8, 0, {}, st.get());
 
   const int k_frames = 5, h_in = 32, w_in = 48;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 16 / upscale);
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, arch->latent_stride);
   const std::size_t z_elems = std::size_t(k_frames) * h_lat * w_lat * 48;
   std::vector<std::uint8_t> kf_rgb(std::size_t(k_frames) * h_in * w_in * 3);
   for (std::size_t i = 0; i < kf_rgb.size(); ++i) kf_rgb[i] = static_cast<std::uint8_t>((i * 29 + 7) & 255);
@@ -241,13 +241,14 @@ void check_flash_vae(int upscale) {
   TempFile tf("vae");
   build_mini_flash_vae(tf.path, upscale);
   const Safetensors vae_st(tf.path);
+  const FlashConfig fc = probe_flash_config(vae_st, upscale);
   gpu::Stream st = gpu::Stream::create();
   RelayFlashVae vae;
   vae.load(vae_st, upscale, st.get());
   const std::string tag = "Flash VAE x" + std::to_string(upscale);
 
   const int frames = 5, h_in = 32, w_in = 32;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 16 / upscale);
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, fc.latent_stride);
   const std::vector<int> kfs = {0, 2, 4};
   std::vector<__nv_bfloat16> z0(kfs.size() * h_lat * w_lat * 48);
   for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = __float2bfloat16_rn(0.05f * float(int(i % 19) - 9));
@@ -277,7 +278,6 @@ void test_flash_vae_graph_and_windows() {
   check_flash_vae(2);
   check_flash_vae(4);
 }
-
 
 }
 

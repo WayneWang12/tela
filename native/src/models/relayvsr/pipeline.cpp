@@ -106,12 +106,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
 
-    if (plan.opts.scale && std::fabs(*plan.opts.scale - float(plan.arch.upscale_factor)) > 1e-3f) {
-      throw parse::ValidationError(
-          "relayvsr: requested scale x" + std::to_string(*plan.opts.scale) +
-              " does not match checkpoint upscale_factor x" + std::to_string(plan.arch.upscale_factor),
-          "upscaler");
-    }
+    check_scale_match(plan.opts, plan.arch.upscale_factor);
 
     plan.vae_path = resolve_vae_path(base, plan.opts, plan.arch.upscale_factor);
     if (plan.vae_path.empty()) {

@@ -23,6 +23,44 @@ using check::require;
 using namespace tela;
 using namespace tela::models::relayvsr;
 
+// On a ramp, bilinear returns the sampled coordinate, so align_corners=false fixes every output in closed
+// form and this anchor shares no expression with the kernel: a wrong phase, factor or clamp moves it.
+void check_lq_x4_against_definition() {
+  const int f = 1, h_in = 4, w_in = 12, unshuffle = 16, cols = 3 * unshuffle * unshuffle;
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 4);
+  std::vector<std::uint8_t> rgb(std::size_t(f) * h_in * w_in * 3);
+  for (int y = 0; y < h_in; ++y)
+    for (int x = 0; x < w_in; ++x)
+      for (int c = 0; c < 3; ++c) rgb[(std::size_t(y) * w_in + x) * 3 + c] = static_cast<std::uint8_t>(x);
+
+  Arena d_in, d_out;
+  d_in.resize(rgb.size());
+  const std::size_t rows = std::size_t(f) * h_lat * w_lat;
+  d_out.resize(rows * std::size_t(cols) * 2);
+  gpu::Stream st;
+  CUDA_CHECK(cudaMemcpyAsync(d_in.at(0), rgb.data(), rgb.size(), cudaMemcpyHostToDevice, st.get()));
+  ops::u8_to_lq(reinterpret_cast<const std::uint8_t*>(d_in.at(0)), reinterpret_cast<__nv_bfloat16*>(d_out.at(0)), f,
+                h_in, w_in, h_lat, w_lat, 4, st.get());
+  std::vector<__nv_bfloat16> got(rows * std::size_t(cols));
+  CUDA_CHECK(cudaMemcpyAsync(got.data(), d_out.at(0), got.size() * 2, cudaMemcpyDeviceToHost, st.get()));
+  CUDA_CHECK(cudaStreamSynchronize(st.get()));
+
+  for (int ly = 0; ly < h_lat; ++ly) {
+    for (int lx = 0; lx < w_lat; ++lx) {
+      for (int dy = 0; dy < unshuffle; ++dy) {
+        for (int dx = 0; dx < unshuffle; ++dx) {
+          const double x_src = std::clamp((double(lx * unshuffle + dx) + 0.5) / 4.0 - 0.5, 0.0, double(w_in - 1));
+          const float ref = std::fma(float(x_src), 2.0f / 255.0f, -1.0f);
+          const std::size_t r = std::size_t(ly) * w_lat + lx;
+          const float g = __bfloat162float(got[r * std::size_t(cols) + (0 * unshuffle + dy) * unshuffle + dx]);
+          require(std::fabs(g - ref) < 8e-3f, "lq x4 matches align_corners=false bilinear by definition");
+        }
+      }
+    }
+  }
+  std::printf("  lq x4    ramp anchor: %d columns match clamp((X+0.5)/4-0.5) in closed form\n", w_lat * unshuffle);
+}
+
 void check_lq(int upscale) {
   const int f = 2, h_in = 13, w_in = 19;
   const int unshuffle = 4 * upscale, cols = 3 * unshuffle * unshuffle, stride = 16 / upscale;
@@ -82,6 +120,7 @@ void check_lq(int upscale) {
 void test_unshuffle_and_patch_flow() {
   check_lq(2);
   check_lq(4);
+  check_lq_x4_against_definition();
 }
 
 void test_full_rmsnorm_rope_and_kv_cache() {
@@ -177,12 +216,11 @@ int host_taps(int p, int scale, double (&w)[4]) {
   return int(base) - 1;
 }
 
-void check_bicubic(int upscale) {
+void check_bicubic(int upscale, int lat, int out_h, int out_w) {
   const int stride = 16 / upscale;
-  const int h_lat = 2, w_lat = 2;
+  const int h_lat = lat, w_lat = lat;
   const int h_lq = h_lat * stride, w_lq = w_lat * stride;
-  const int out_h = 26, out_w = 30;
-  const std::string tag = "bicubic x" + std::to_string(upscale);
+  const std::string tag = "bicubic x" + std::to_string(upscale) + " lat" + std::to_string(lat);
   std::mt19937 rng(99);
   std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
   std::vector<__nv_bfloat16> lr(std::size_t(h_lq) * w_lq * 3);
@@ -249,12 +287,13 @@ void check_bicubic(int upscale) {
       }
     }
   }
-  std::printf("  %-13s lr %dx%d -> out %dx%d: matches the host reference\n", tag.c_str(), h_lq, w_lq, out_h, out_w);
+  std::printf("  %-16s lr %dx%d -> out %dx%d: matches the host reference\n", tag.c_str(), h_lq, w_lq, out_h, out_w);
 }
 
 void test_bicubic_and_conv2d_3ch() {
-  check_bicubic(2);
-  check_bicubic(4);
+  check_bicubic(2, 2, 26, 30);
+  check_bicubic(4, 2, 26, 30);
+  check_bicubic(4, 6, 96, 96);
 }
 
 }

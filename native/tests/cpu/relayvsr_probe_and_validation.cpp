@@ -293,7 +293,8 @@ void test_options_and_aliases() {
   x4.checkpoint = dit_x4_p;
   x4.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x4");
   validate(x4);
-  require(*tela::models::relayvsr::parse(x4).scale == 4.0f, "scale x4 on x4 checkpoint");
+  const Options x4_opts = tela::models::relayvsr::parse(x4);
+  require(x4_opts.scale && *x4_opts.scale == 4.0f, "scale x4 on x4 checkpoint");
   engine::Options x2_on_x4 = x4;
   x2_on_x4.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x2");
   require(!error_of([&] { validate(x2_on_x4); }).empty(), "reject x2 on x4 checkpoint");

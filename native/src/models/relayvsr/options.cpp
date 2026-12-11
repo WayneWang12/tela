@@ -272,6 +272,14 @@ Options parse(const engine::Options& base) {
   return opts;
 }
 
+void check_scale_match(const Options& opts, int upscale_factor) {
+  if (!opts.scale || std::fabs(*opts.scale - float(upscale_factor)) <= 1e-3f) return;
+  throw parse::ValidationError("relayvsr: requested scale x" + std::to_string(int(*opts.scale + 0.5f)) +
+                                   " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor) +
+                                   " (use --upscaler relayvsr-x2 or relayvsr-x4 to pick the matching weights)",
+                               "upscaler");
+}
+
 linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts) {
   return quant::resolve_dit_weight_format(arch.weight_format, opts.quant, arch.dim, arch.ffn_dim, "relayvsr",
                                           "ffn_dim");
@@ -340,13 +348,7 @@ void validate(const engine::Options& base) {
       if (arch) {
         upscale_factor = arch->upscale_factor;
         (void)resolve_weight_format(*arch, opts);
-        if (opts.scale && std::fabs(*opts.scale - float(upscale_factor)) > 1e-3f) {
-          throw parse::ValidationError(
-              "relayvsr: requested scale x" + std::to_string(*opts.scale) +
-                  " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor) +
-                  " (use --upscaler relayvsr-x2 or relayvsr-x4 to pick the matching weights)",
-              "upscaler");
-        }
+        check_scale_match(opts, upscale_factor);
       }
     }
     const fs::path vae_path = resolve_vae_path(base, opts, upscale_factor, false);

@@ -266,7 +266,7 @@ Options parse(const engine::Options& base) {
       opts.quant = quant::parse_dit_quant(v);
     } else {
       fail("upscaler", k + "=" + v,
-           "unsupported RelayVSR modifier '" + k + "' (allowed: x2, detail=, interval=, vae=, quant=, seed=)");
+           "unsupported RelayVSR modifier '" + k + "' (allowed: x2, x4, detail=, interval=, vae=, quant=, seed=)");
     }
   }
   return opts;

@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -21,42 +23,67 @@ using check::require;
 using namespace tela;
 using namespace tela::models::relayvsr;
 
-void test_unshuffle_and_patch_flow() {
+// The LQ tokens at both native scales: x2 samples the frame directly through an 8x8 unshuffle, x4 bilinearly
+// upsamples by 4 first and unshuffles by 16. Both land on the same latent grid, so one reference covers them.
+void check_lq(int upscale) {
   const int f = 2, h_in = 13, w_in = 19;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 8);
+  const int unshuffle = 4 * upscale, cols = 3 * unshuffle * unshuffle, stride = 16 / upscale;
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, stride);
+  const std::string tag = "lq x" + std::to_string(upscale);
   std::vector<std::uint8_t> rgb(std::size_t(f) * h_in * w_in * 3);
   for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 37 + 11) & 255);
 
   Arena d_in, d_out;
   d_in.resize(rgb.size());
   const std::size_t rows = std::size_t(f) * h_lat * w_lat;
-  d_out.resize(rows * 192 * 2);
+  d_out.resize(rows * std::size_t(cols) * 2);
   gpu::Stream st;
   CUDA_CHECK(cudaMemcpyAsync(d_in.at(0), rgb.data(), rgb.size(), cudaMemcpyHostToDevice, st.get()));
-  ops::u8_to_lq_unshuffle8(reinterpret_cast<const std::uint8_t*>(d_in.at(0)),
-                           reinterpret_cast<__nv_bfloat16*>(d_out.at(0)), f, h_in, w_in, h_lat, w_lat, st.get());
-  std::vector<__nv_bfloat16> got(rows * 192);
+  ops::u8_to_lq(reinterpret_cast<const std::uint8_t*>(d_in.at(0)), reinterpret_cast<__nv_bfloat16*>(d_out.at(0)), f,
+                h_in, w_in, h_lat, w_lat, upscale, st.get());
+  std::vector<__nv_bfloat16> got(rows * std::size_t(cols));
   CUDA_CHECK(cudaMemcpyAsync(got.data(), d_out.at(0), got.size() * 2, cudaMemcpyDeviceToHost, st.get()));
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
 
+  const auto px = [&](int fi, int y, int x, int c) {
+    const int sy = std::min(std::max(y, 0), h_in - 1), sx = std::min(std::max(x, 0), w_in - 1);
+    return float(rgb[((std::size_t(fi) * h_in + sy) * w_in + sx) * 3 + c]);
+  };
   for (int fi = 0; fi < f; ++fi) {
     for (int ly = 0; ly < h_lat; ++ly) {
       for (int lx = 0; lx < w_lat; ++lx) {
         const std::size_t r = (std::size_t(fi) * h_lat + ly) * w_lat + lx;
         for (int c = 0; c < 3; ++c) {
-          for (int dy = 0; dy < 8; ++dy) {
-            for (int dx = 0; dx < 8; ++dx) {
-              const int sy = std::min(ly * 8 + dy, h_in - 1);
-              const int sx = std::min(lx * 8 + dx, w_in - 1);
-              const float ref = std::fma(float(rgb[((std::size_t(fi) * h_in + sy) * w_in + sx) * 3 + c]), 2.0f / 255.0f, -1.0f);
-              const float g = __bfloat162float(got[r * 192 + (c * 8 + dy) * 8 + dx]);
-              require(std::fabs(g - ref) < 8e-3f, "unshuffle8 parity");
+          for (int dy = 0; dy < unshuffle; ++dy) {
+            for (int dx = 0; dx < unshuffle; ++dx) {
+              float v;
+              if (upscale == 2) {
+                v = px(fi, std::min(ly * unshuffle + dy, h_in - 1), std::min(lx * unshuffle + dx, w_in - 1), c);
+              } else {
+                const double fy = (double(ly * unshuffle + dy) + 0.5) / 4.0 - 0.5;
+                const double fx = (double(lx * unshuffle + dx) + 0.5) / 4.0 - 0.5;
+                const int y0 = int(std::floor(fy)), x0 = int(std::floor(fx));
+                const double wy = fy - y0, wx = fx - x0;
+                const double top = px(fi, y0, x0, c) * (1.0 - wx) + px(fi, y0, x0 + 1, c) * wx;
+                const double bot = px(fi, y0 + 1, x0, c) * (1.0 - wx) + px(fi, y0 + 1, x0 + 1, c) * wx;
+                v = float(top * (1.0 - wy) + bot * wy);
+              }
+              const float ref = std::fma(v, 2.0f / 255.0f, -1.0f);
+              const float g = __bfloat162float(got[r * std::size_t(cols) + (c * unshuffle + dy) * unshuffle + dx]);
+              require(std::fabs(g - ref) < 8e-3f, tag + " parity");
             }
           }
         }
       }
     }
   }
+  std::printf("  %-8s unshuffle %2d, grid %dx%d, %zu rows x %d cols: matches the host reference\n", tag.c_str(),
+              unshuffle, h_lat, w_lat, rows, cols);
+}
+
+void test_unshuffle_and_patch_flow() {
+  check_lq(2);
+  check_lq(4);
 }
 
 void test_full_rmsnorm_rope_and_kv_cache() {
@@ -140,10 +167,26 @@ void test_full_rmsnorm_rope_and_kv_cache() {
   }
 }
 
-void test_bicubic_and_conv2d_3ch() {
+// Cubic convolution weights for output p at a given scale, derived here rather than tabulated so the test
+// does not restate the kernel. At scale 2 these must reproduce the dyadic table the x2-only path carried.
+int host_taps(int p, int scale, double (&w)[4]) {
+  constexpr double a = -0.75;
+  const double src = (double(p) + 0.5) / double(scale) - 0.5;
+  const double base = std::floor(src);
+  const double t = src - base, u = 1.0 - t, t1 = t + 1.0;
+  w[0] = ((a * t1 - 5.0 * a) * t1 + 8.0 * a) * t1 - 4.0 * a;
+  w[1] = ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0;
+  w[2] = ((a + 2.0) * u - (a + 3.0)) * u * u + 1.0;
+  w[3] = 1.0 - w[0] - w[1] - w[2];
+  return int(base) - 1;
+}
+
+void check_bicubic(int upscale) {
+  const int stride = 16 / upscale;
   const int h_lat = 2, w_lat = 2;
-  const int h_lq = h_lat * 8, w_lq = w_lat * 8;
+  const int h_lq = h_lat * stride, w_lq = w_lat * stride;
   const int out_h = 26, out_w = 30;
+  const std::string tag = "bicubic x" + std::to_string(upscale);
   std::mt19937 rng(99);
   std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
   std::vector<__nv_bfloat16> lr(std::size_t(h_lq) * w_lq * 3);
@@ -159,36 +202,50 @@ void test_bicubic_and_conv2d_3ch() {
   CUDA_CHECK(cudaMemcpyAsync(d_lr.at(0), lr.data(), lr.size() * 2, cudaMemcpyHostToDevice, st.get()));
   CUDA_CHECK(cudaMemcpyAsync(d_res.at(0), res.data(), res.size() * 2, cudaMemcpyHostToDevice, st.get()));
   const float detail = 0.6f;
-  ops::fused_residual_bicubic_x2_f32(reinterpret_cast<const __nv_bfloat16*>(d_res.at(0)),
-                                     reinterpret_cast<const __nv_bfloat16*>(d_lr.at(0)),
-                                     reinterpret_cast<float*>(d_f32.at(0)), h_lat, w_lat, out_h, out_w, detail, st.get());
+  ops::fused_residual_bicubic_f32(reinterpret_cast<const __nv_bfloat16*>(d_res.at(0)),
+                                  reinterpret_cast<const __nv_bfloat16*>(d_lr.at(0)),
+                                  reinterpret_cast<float*>(d_f32.at(0)), h_lat, w_lat, out_h, out_w, detail, upscale,
+                                  st.get());
   std::vector<float> got(std::size_t(3) * out_h * out_w);
   CUDA_CHECK(cudaMemcpyAsync(got.data(), d_f32.at(0), got.size() * sizeof(float), cudaMemcpyDeviceToHost, st.get()));
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
 
-  constexpr double w_even[4] = {-9.0 / 256.0, 67.0 / 256.0, 225.0 / 256.0, -27.0 / 256.0};
-  constexpr double w_odd[4] = {-27.0 / 256.0, 225.0 / 256.0, 67.0 / 256.0, -9.0 / 256.0};
+  if (upscale == 2) {  // the weights the x2-only kernel used to hard-code, to the bit
+    constexpr double w_even[4] = {-9.0 / 256.0, 67.0 / 256.0, 225.0 / 256.0, -27.0 / 256.0};
+    constexpr double w_odd[4] = {-27.0 / 256.0, 225.0 / 256.0, 67.0 / 256.0, -9.0 / 256.0};
+    double w[4];
+    require(host_taps(4, 2, w) == 0, "x2 even tap origin");
+    for (int i = 0; i < 4; ++i) require(w[i] == w_even[i], "x2 even weights unchanged");
+    require(host_taps(5, 2, w) == 1, "x2 odd tap origin");
+    for (int i = 0; i < 4; ++i) require(w[i] == w_odd[i], "x2 odd weights unchanged");
+  }
+
   for (int y = 0; y < out_h; ++y) {
     for (int x = 0; x < out_w; ++x) {
-      const bool yo = (y & 1) != 0, xo = (x & 1) != 0;
-      const int ky0 = (y >> 1) - (yo ? 1 : 2), kx0 = (x >> 1) - (xo ? 1 : 2);
+      double wy[4], wx[4];
+      const int ky0 = host_taps(y, upscale, wy), kx0 = host_taps(x, upscale, wx);
       for (int c = 0; c < 3; ++c) {
         double acc = 0.0;
         for (int i = 0; i < 4; ++i) {
           const int sy = std::clamp(ky0 + i, 0, h_lq - 1);
           for (int j = 0; j < 4; ++j) {
             const int sx = std::clamp(kx0 + j, 0, w_lq - 1);
-            acc += (yo ? w_odd[i] : w_even[i]) * (xo ? w_odd[j] : w_even[j]) *
-                   double(__bfloat162float(lr[(std::size_t(sy) * w_lq + sx) * 3 + c]));
+            acc += wy[i] * wx[j] * double(__bfloat162float(lr[(std::size_t(sy) * w_lq + sx) * 3 + c]));
           }
         }
         const int ly = y >> 4, lx = x >> 4, sub = ((y & 15) << 4) | (x & 15);
         acc += double(detail) * double(__bfloat162float(res[(std::size_t(ly) * w_lat + lx) * 768 + c * 256 + sub]));
         const float g = got[(std::size_t(c) * out_h + y) * out_w + x];
-        require(std::fabs(double(g) - acc) < 1e-5, "bicubic x2 + residual FP32 parity");
+        require(std::fabs(double(g) - acc) < 1e-5, tag + " + residual FP32 parity");
       }
     }
   }
+  std::printf("  %-13s lr %dx%d -> out %dx%d: matches the host reference\n", tag.c_str(), h_lq, w_lq, out_h, out_w);
+}
+
+void test_bicubic_and_conv2d_3ch() {
+  check_bicubic(2);
+  check_bicubic(4);
 }
 
 }

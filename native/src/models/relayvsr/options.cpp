@@ -66,8 +66,8 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   const int unshuffle = isqrt_exact(c_in / 3);
   if (unshuffle <= 0 || (unshuffle % 4) != 0) bad_ckpt(st, "invalid lq_proj_in.conv1 pixel_unshuffle factor");
   cfg.upscale_factor = unshuffle / 4;
-  if (cfg.upscale_factor != 2) {
-    bad_ckpt(st, "RelayVSR x" + std::to_string(cfg.upscale_factor) + " is not supported yet (supported: x2)");
+  if (cfg.upscale_factor != 2 && cfg.upscale_factor != 4) {
+    bad_ckpt(st, "RelayVSR x" + std::to_string(cfg.upscale_factor) + " is not supported (supported: x2, x4)");
   }
   cfg.latent_stride = 16 / cfg.upscale_factor;
   cfg.lq_hidden1 = static_cast<int>(conv1_w.shape[0]);
@@ -171,8 +171,8 @@ FlashConfig probe_flash_config(const Safetensors& st, int expected_upscale_facto
     bad_ckpt(st, "Flash VAE upscale_factor (x" + std::to_string(cfg.upscale_factor) +
                      ") does not match DiT upscale_factor (x" + std::to_string(expected_upscale_factor) + ")");
   }
-  if (cfg.upscale_factor != 2) {
-    bad_ckpt(st, "Flash VAE upscale_factor x" + std::to_string(cfg.upscale_factor) + " is not supported yet");
+  if (cfg.upscale_factor != 2 && cfg.upscale_factor != 4) {
+    bad_ckpt(st, "Flash VAE upscale_factor x" + std::to_string(cfg.upscale_factor) + " is not supported");
   }
   cfg.latent_stride = 16 / cfg.upscale_factor;
 

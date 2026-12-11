@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -104,7 +105,7 @@ void build_mini_dit(const fs::path& path) {
   write_safetensors(path, entries);
 }
 
-void build_mini_flash_vae(const fs::path& path) {
+void build_mini_flash_vae(const fs::path& path, int upscale) {
   constexpr int D = 512;
   constexpr int KV = 128;
   constexpr int HID = 128;
@@ -165,7 +166,8 @@ void build_mini_flash_vae(const fs::path& path) {
     add_f32(bp + "feed_forward.down.weight", {D, HID});
   }
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"config", R"({"upscale_factor":2,"spatial_attention":{"video_window_size":[24,24],"condition_self_window_size":[48,48]}})"}};
+      {"config", R"({"upscale_factor":)" + std::to_string(upscale) +
+                     R"(,"spatial_attention":{"video_window_size":[24,24],"condition_self_window_size":[48,48]}})"}};
   write_safetensors(path, entries, meta);
 }
 
@@ -226,38 +228,49 @@ void test_dit_graph_and_chunked_kv() {
   require(max_chunk < 0.05f, "DiT chunked INT8 KV cache parity");
 }
 
-void test_flash_vae_graph_and_windows() {
+// Decode at both native scales. The same encoder weights serve either one -- only the third stage's stride
+// changes -- so this also pins that x4 keeps the latent grid the DiT produced.
+void check_flash_vae(int upscale) {
   TempFile tf("vae");
-  build_mini_flash_vae(tf.path);
+  build_mini_flash_vae(tf.path, upscale);
   const Safetensors vae_st(tf.path);
   gpu::Stream st = gpu::Stream::create();
   RelayFlashVae vae;
-  vae.load(vae_st, 2, st.get());
+  vae.load(vae_st, upscale, st.get());
+  const std::string tag = "Flash VAE x" + std::to_string(upscale);
 
   const int frames = 5, h_in = 32, w_in = 32;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 8);
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 16 / upscale);
   const std::vector<int> kfs = {0, 2, 4};
   std::vector<__nv_bfloat16> z0(kfs.size() * h_lat * w_lat * 48);
   for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = __float2bfloat16_rn(0.05f * float(int(i % 19) - 9));
   std::vector<std::uint8_t> lr(std::size_t(frames) * h_in * w_in * 3);
   for (std::size_t i = 0; i < lr.size(); ++i) lr[i] = static_cast<std::uint8_t>((i * 41 + 13) & 255);
 
-  const std::size_t out_bytes = std::size_t(frames) * (h_in * 2) * (w_in * 2) * 3;
+  const std::size_t out_bytes = std::size_t(frames) * (h_in * upscale) * (w_in * upscale) * 3;
   std::vector<std::uint8_t> out_eager(out_bytes), out_graph(out_bytes);
   vae.decode(z0.data(), lr.data(), frames, h_in, w_in, kfs, 1.0f, plan::CudaGraph::off, out_eager.data(), st.get());
   vae.decode(z0.data(), lr.data(), frames, h_in, w_in, kfs, 1.0f, plan::CudaGraph::on, out_graph.data(), st.get());
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
-  require(out_eager == out_graph, "Flash VAE CUDA Graph bit-exactness across multi-window decode");
+  require(out_eager == out_graph, tag + " CUDA Graph bit-exactness across multi-window decode");
 
-  std::vector<std::uint8_t> out_t1(std::size_t(h_in * 2) * (w_in * 2) * 3);
+  std::vector<std::uint8_t> out_t1(std::size_t(h_in * upscale) * (w_in * upscale) * 3);
   vae.decode(z0.data(), lr.data(), 1, h_in, w_in, {0}, 1.0f, plan::CudaGraph::off, out_t1.data(), st.get());
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
   bool any_nz = false;
   for (std::uint8_t b : out_t1) {
     if (b != 0) any_nz = true;
   }
-  require(any_nz, "Flash VAE T=1 single-image output non-zero");
+  require(any_nz, tag + " T=1 single-image output non-zero");
+  std::printf("  %-13s lr %dx%d, latent %dx%d -> out %dx%d\n", tag.c_str(), h_in, w_in, h_lat, w_lat,
+              h_in * upscale, w_in * upscale);
 }
+
+void test_flash_vae_graph_and_windows() {
+  check_flash_vae(2);
+  check_flash_vae(4);
+}
+
 
 }
 

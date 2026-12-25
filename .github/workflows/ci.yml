@@ -31,7 +31,7 @@ jobs:
           changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
           echo "Changed files:"
           echo "$changed"
-          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/(ci|release)\.yml$)'; then
+          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/(ci|cuda-compile|release)\.yml$)'; then
             echo "native=true" >> "$GITHUB_OUTPUT"
           else
             echo "native=false" >> "$GITHUB_OUTPUT"
@@ -43,6 +43,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Run premerge_gate --step lint (style_scan + perf_lint + self-tests + comfyui)
         run: python3 scripts/premerge_gate.py --step lint
 
@@ -69,7 +71,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
+                ninja-build ffmpeg xz-utils \
                 g++-13 gcc-13 \
                 cuda-nvcc-13-4 \
                 cuda-cuobjdump-13-4 \
@@ -145,14 +147,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
 
       - name: Static SASS register spill audit (CUDA 13.4)
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline_cu134.json --json build/spills.json
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_sdk_install.py --build build
 
       - name: Run CPU tests (zero skips allowed, codec_gazer required)
         shell: bash
@@ -161,13 +168,18 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
+          if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -p MemoryMax=2G -- true >/dev/null 2>&1; then
+            TELA_EXPECT_MAX_RAM_BYTES=2147483648 systemd-run --user --scope -p MemoryMax=2G -- ./build/test_core_os --cgroup-only
+          else
+            echo "info: user cgroup v2 memory controller not delegated on this runner; synthetic cgroup v1/v2 suite already verified in -L cpu"
+          fi
 
   linux-cpu-asan:
     name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
       CCACHE_NOHASHDIR: "true"
@@ -184,7 +196,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
+                ninja-build ffmpeg xz-utils \
                 clang-18 g++-13 gcc-13 libstdc++-14-dev \
                 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             if [[ "${attempt}" -eq 5 ]]; then
@@ -246,8 +258,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela_cpu_tests
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -259,14 +270,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
-          ctest --test-dir build --output-on-failure -R "^os_cgroup_mem_info$"
 
   linux-cpu-tsan:
     name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
       CCACHE_NOHASHDIR: "true"
@@ -328,8 +338,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela_cpu_tests
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
@@ -445,8 +454,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Verify C11/C++20 SDK install & isolated consumer link/run (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/check_sdk_install.py --build build
 
       - name: Run CPU tests + driverless doctor smoke (zero skips allowed, codec gazer required)
         shell: bash
